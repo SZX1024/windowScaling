@@ -27,6 +27,8 @@
 1. 原版 Magpie 是“独立缩放窗口 + 捕获 + 计算着色器效果链”，**不是覆盖层 hack**；
 2. 在 KWin/Wayland 下 `XWarpPointer` 与 `XTestFake*` **不产生任何事件**，唯一可用的输入回传通道是 `XSendEvent`（见 `docs/PLAN-v0.4-magpie-parity.md` 第 10 节）。
 
+**当前已知缺陷台账见 `docs/KNOWN-ISSUES.md`（用户 2026-10-18 实测结论：可用但不稳定）。**
+
 **旧实现（`src/capture|input|shader_pipeline|overlay_window|main_window` 及其 `bin/windowScaling`）仅作参考保留，不再演进。**
 新代号 v0.4 的目录与实现方式见 `docs/PLAN-v0.4-magpie-parity.md`；效果格式见 `docs/MAGPIEFX-GLSL.md`；
 P0 原型见 `docs/P0.md`（`bin/p0-scaling`）。
