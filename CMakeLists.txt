@@ -108,3 +108,58 @@ enable_testing()
 add_executable(test_magpiefx tests/test_magpiefx.cpp)
 target_link_libraries(test_magpiefx PRIVATE magpiefx)
 add_test(NAME magpiefx COMMAND test_magpiefx)
+# ---- v0.4 M2：ws（XDamage 门控捕获 + magpiefx 效果链 + 热键宿主）----
+pkg_check_modules(XDAMAGE QUIET xdamage)
+
+add_executable(ws
+    src/ws/main.cpp
+    src/core/capture/x11_source.h
+    src/core/capture/x11_source.cpp
+    src/core/host/config.h
+    src/core/host/config.cpp
+    src/core/host/hotkeys.h
+    src/core/host/hotkeys.cpp
+    src/core/host/render_view.h
+    src/core/host/render_view.cpp
+    src/core/host/host_session.h
+    src/core/host/host_session.cpp
+    src/core/host/host_app.h
+    src/core/host/host_app.cpp
+    src/p0/injector.h
+    src/p0/injector.cpp
+    src/capture.h
+    src/capture.cpp
+)
+
+target_include_directories(ws PRIVATE
+    src
+    src/p0
+    src/core/host
+    src/core/capture
+    ${X11_INCLUDE_DIRS}
+)
+
+target_compile_options(ws PRIVATE -Wall -Wextra)
+
+target_link_libraries(ws PRIVATE
+    magpiefx
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::OpenGL
+    Qt6::OpenGLWidgets
+    ${X11_LIBRARIES}
+)
+
+if(XDAMAGE_FOUND AND NOT WS_NO_XDAMAGE)
+    message(STATUS "ws: 链接 libXdamage（脏区门控）")
+    target_compile_definitions(ws PRIVATE WS_HAVE_XDAMAGE=1)
+    target_include_directories(ws PRIVATE ${XDAMAGE_INCLUDE_DIRS})
+    target_link_libraries(ws PRIVATE ${XDAMAGE_LIBRARIES})
+else()
+    message(STATUS "ws: 未找到 pkg-config xdamage，运行时 dlopen 探测并回退定时抓取")
+endif()
+
+set_target_properties(ws PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
+)
