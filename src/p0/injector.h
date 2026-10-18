@@ -31,6 +31,17 @@ public:
     void button(int button, bool pressed, const QPoint &gameLocal, unsigned int buttonState);
     void wheel(int notches, bool up, const QPoint &gameLocal, unsigned int buttonState);
 
+    struct Stats {
+        int motion = 0;
+        int press = 0;
+        int release = 0;
+        int wheel = 0;
+        int dropped = 0;   // XSendEvent 返回 0：没有客户端在该窗口上选择对应事件掩码
+        int redirected = 0; // 顶层不可达，改投到更深的子窗口后成功
+    };
+    Stats stats() const { return m_stats; }
+    void resetStats() { m_stats = Stats{}; }
+
 signals:
     void escPressed();
     void hudToggleRequested();
@@ -38,6 +49,8 @@ signals:
 private:
     void sendState(long action);
     static unsigned int maskOf(int button);
+
+    Stats m_stats;
 
     _XDisplay *m_dpy = nullptr;
     unsigned long m_root = 0;

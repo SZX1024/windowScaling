@@ -4,6 +4,8 @@
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
 
+#include <cstdio>
+
 using Display = _XDisplay;
 
 static int g_lastError = 0;
@@ -179,6 +181,101 @@ unsigned int Injector::maskOf(int button)
     return button >= 1 && button <= 5 ? 1u << (7 + button) : 0u;
 }
 
+namespace {
+// 在 win 内找到包含 point 的最深可见子窗口，并回填该窗口内的局部坐标
+unsigned long findWindowAtRec(Display *dpy, unsigned long win, const QPoint &point,
+                              int *outX, int *outY, int depth)
+{
+    *outX = point.x();
+    *outY = point.y();
+    if (depth <= 0 || !dpy) {
+        return win;
+    }
+    Window rootRet = None, parentRet = None, *kids = nullptr;
+    unsigned int n = 0;
+    if (!XQueryTree(dpy, win, &rootRet, &parentRet, &kids, &n)) {
+        return win;
+    }
+    unsigned long best = win;
+    for (unsigned int i = 0; i < n; ++i) {
+        XWindowAttributes a{};
+        if (!XGetWindowAttributes(dpy, kids[i], &a) || a.map_state != IsViewable
+            || a.c_class == InputOnly) {
+            continue;
+        }
+        int lx = 0, ly = 0;
+        Window childRet = None;
+        if (!XTranslateCoordinates(dpy, win, kids[i], point.x(), point.y(), &lx, &ly, &childRet)) {
+            continue;
+        }
+        if (lx >= 0 && ly >= 0 && lx < a.width && ly < a.height) {
+            int dx = lx, dy = ly;
+            best = findWindowAtRec(dpy, kids[i], QPoint(lx, ly), &dx, &dy, depth - 1);
+            *outX = dx;
+            *outY = dy;
+            break;
+        }
+    }
+    if (kids) {
+        XFree(kids);
+    }
+    return best;
+}
+} // namespace
+
+static void debugLog(const char *tag, bool ok, unsigned long win, const QPoint &p,
+                     const Injector::Stats &stats)
+{
+    static const bool enabled = qEnvironmentVariableIsSet("WS_INPUT_DEBUG");
+    if (!enabled) {
+        return;
+    }
+    const int total = stats.motion + stats.press + stats.release + stats.wheel;
+    if (!ok || total % 100 == 0) {
+        std::fprintf(stderr,
+                     "[input] %-7s ok=%d target=0x%lx at=(%d,%d) total=%d dropped=%d redirected=%d\n",
+                     tag, ok ? 1 : 0, win, p.x(), p.y(), total, stats.dropped, stats.redirected);
+        std::fflush(stderr);
+    }
+}
+
+static bool deliverEvent(Display *dpy, unsigned long target, unsigned long root,
+                         const QRect &gameRect, XEvent &ev, long mask,
+                         const QPoint &gameLocal, bool isButton, Injector::Stats &stats)
+{
+    if (!dpy || !target) {
+        ++stats.dropped;
+        return false;
+    }
+    if (XSendEvent(dpy, target, False, mask, &ev)) {
+        return true;
+    }
+    int lx = 0, ly = 0;
+    const unsigned long deep = findWindowAtRec(dpy, target, gameLocal, &lx, &ly, 4);
+    if (deep && deep != target) {
+        XEvent copy = ev;
+        if (isButton) {
+            copy.xbutton.window = deep;
+            copy.xbutton.x = lx;
+            copy.xbutton.y = ly;
+            copy.xbutton.x_root = gameRect.x() + lx;
+            copy.xbutton.y_root = gameRect.y() + ly;
+        } else {
+            copy.xmotion.window = deep;
+            copy.xmotion.x = lx;
+            copy.xmotion.y = ly;
+            copy.xmotion.x_root = gameRect.x() + lx;
+            copy.xmotion.y_root = gameRect.y() + ly;
+        }
+        if (XSendEvent(dpy, deep, False, mask, &copy)) {
+            ++stats.redirected;
+            return true;
+        }
+    }
+    ++stats.dropped;
+    return false;
+}
+
 void Injector::motion(const QPoint &p, unsigned int state)
 {
     XEvent ev{};
@@ -194,11 +291,17 @@ void Injector::motion(const QPoint &p, unsigned int state)
     ev.xmotion.same_screen = True;
     ev.xmotion.state = state;
     ev.xmotion.is_hint = NotifyNormal;
-    sendTo(m_dpy, m_target, ev, PointerMotionMask);
+    ++m_stats.motion;
+    const bool ok = deliverEvent(m_dpy, m_target, m_root, m_gameRect, ev, PointerMotionMask, p, false, m_stats);
+    XFlush(m_dpy);
+    debugLog("motion", ok, m_target, p, m_stats);
 }
 
 void Injector::button(int btn, bool pressed, const QPoint &p, unsigned int state)
 {
+    // 先把指针位置同步一次：部分程序用“最近一次移动”决定点击落点
+    motion(p, state);
+
     XEvent ev{};
     ev.xbutton.type = pressed ? ButtonPress : ButtonRelease;
     ev.xbutton.display = m_dpy;
@@ -209,10 +312,22 @@ void Injector::button(int btn, bool pressed, const QPoint &p, unsigned int state
     ev.xbutton.y = p.y();
     ev.xbutton.x_root = m_gameRect.x() + p.x();
     ev.xbutton.y_root = m_gameRect.y() + p.y();
-    ev.xbutton.state = state & ~maskOf(btn);
+    // X 协议：事件里的 state 是“事件发生前”的按键状态。
+    // 按下前该键未按下（剔除自身位）；松开前它仍按下（置位）。
+    ev.xbutton.state = pressed ? (state & ~maskOf(btn)) : (state | maskOf(btn));
     ev.xbutton.button = static_cast<unsigned int>(btn);
     ev.xbutton.same_screen = True;
-    sendTo(m_dpy, m_target, ev, pressed ? ButtonPressMask : ButtonReleaseMask);
+    if (btn >= 4 && btn <= 7) {
+        ++m_stats.wheel;
+    } else if (pressed) {
+        ++m_stats.press;
+    } else {
+        ++m_stats.release;
+    }
+    const bool ok = deliverEvent(m_dpy, m_target, m_root, m_gameRect, ev,
+                                 pressed ? ButtonPressMask : ButtonReleaseMask, p, true, m_stats);
+    XFlush(m_dpy);
+    debugLog(pressed ? "press" : "release", ok, m_target, p, m_stats);
 }
 
 void Injector::wheel(int notches, bool up, const QPoint &p, unsigned int state)
