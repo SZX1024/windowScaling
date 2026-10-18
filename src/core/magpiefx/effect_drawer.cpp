@@ -239,6 +239,7 @@ bool EffectDrawer::initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& d
     m_desc = desc;
     m_option = option;
     m_inputSize = inputSize;
+    m_rendererSize = rendererSize;
 
     QString sizeError;
     m_outputSize = computeOutputSize(desc, option, inputSize, rendererSize, &sizeError);
@@ -254,69 +255,13 @@ bool EffectDrawer::initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& d
     }
 
     // 1. 纹理
-    for (const EffectTexture& texture : desc.textures) {
-        TextureSlot slotEntry;
-        slotEntry.name = texture.name;
-        slotEntry.isInput = texture.isInput;
-        slotEntry.glFormat = glFormatFromName(effectiveFormat(texture));
-        if (texture.isInput) {
-            slotEntry.texture = 0; // 调用方的纹理，本对象不拥有
-            slotEntry.owned = false;
-            slotEntry.size = inputSize;
-            m_textures.append(slotEntry);
-            continue;
+    if (!createTextures(&localErrors)) {
+        if (errors) {
+            *errors += localErrors;
         }
-
-        QSize size = m_outputSize;
-        if (texture.hasSize) {
-            ExprContext context;
-            context.inputWidth = inputSize.width();
-            context.inputHeight = inputSize.height();
-            context.outputWidth = m_outputSize.width();
-            context.outputHeight = m_outputSize.height();
-            context.hasInput = true;
-            context.hasOutput = true;
-
-            const ExprResult width = evaluateExpr(texture.widthExpr.toStdString(), context);
-            const ExprResult height = evaluateExpr(texture.heightExpr.toStdString(), context);
-            if (!width.ok || !height.ok) {
-                report(QStringLiteral("%1: 纹理 %2 的尺寸表达式求值失败（%3）")
-                           .arg(desc.name, texture.name,
-                                QString::fromStdString(width.ok ? height.error : width.error)));
-                continue;
-            }
-            if (width.value < 1.0 || height.value < 1.0) {
-                report(QStringLiteral("%1: 纹理 %2 的尺寸必须 >= 1").arg(desc.name, texture.name));
-                continue;
-            }
-            size = sanitizedSize(width.value, height.value);
-        } else if (!texture.sourceFile.isEmpty()) {
-            size = QSize();
-        }
-
-        m_textures.append(slotEntry);
-        // 文件纹理的尺寸可能来自图片本身
-        if (!texture.sourceFile.isEmpty() && !texture.hasSize) {
-            QString path = texture.sourceFile;
-            if (QFileInfo(path).isRelative()) {
-                path = QFileInfo(m_desc.sourcePath).absoluteDir().filePath(path);
-            }
-            const QImage image(path);
-            if (image.isNull()) {
-                report(QStringLiteral("%1: 无法加载 //!SOURCE %2").arg(desc.name, texture.sourceFile));
-                continue;
-            }
-            size = image.size();
-        }
-        if (!createTexture(texture.name, size, effectiveFormat(texture),
-                           !texture.sourceFile.isEmpty())) {
-            report(QStringLiteral("%1: 无法创建纹理 %2（%3x%4）")
-                       .arg(desc.name, texture.name)
-                       .arg(size.width())
-                       .arg(size.height()));
-        }
+        release();
+        return false;
     }
-
     if (!localErrors.isEmpty()) {
         if (errors) {
             *errors += localErrors;
@@ -509,7 +454,211 @@ void EffectDrawer::release()
     m_outputTexture = 0;
     m_outputSize = QSize();
     m_inputSize = QSize();
+    m_rendererSize = QSize();
     m_initialized = false;
+}
+
+void EffectDrawer::destroyOwnedTextures()
+{
+    if (!m_gl) {
+        return;
+    }
+    for (TextureSlot& texture : m_textures) {
+        if (texture.owned && texture.texture != 0) {
+            m_gl->glDeleteTextures(1, &texture.texture);
+        }
+        texture.texture = 0;
+        texture.owned = false;
+    }
+}
+
+bool EffectDrawer::createTextures(QStringList* localErrors)
+{
+    destroyOwnedTextures();
+    m_textures.clear();
+    m_outputTexture = 0;
+
+    const QString name = m_desc.name;
+    for (const EffectTexture& texture : m_desc.textures) {
+        TextureSlot slotEntry;
+        slotEntry.name = texture.name;
+        slotEntry.isInput = texture.isInput;
+        slotEntry.glFormat = glFormatFromName(effectiveFormat(texture));
+        if (texture.isInput) {
+            slotEntry.texture = 0; // 调用方的纹理，本对象不拥有
+            slotEntry.owned = false;
+            slotEntry.size = m_inputSize;
+            m_textures.append(slotEntry);
+            continue;
+        }
+
+        QSize size = m_outputSize;
+        if (texture.hasSize) {
+            ExprContext context;
+            context.inputWidth = m_inputSize.width();
+            context.inputHeight = m_inputSize.height();
+            context.outputWidth = m_outputSize.width();
+            context.outputHeight = m_outputSize.height();
+            context.hasInput = true;
+            context.hasOutput = true;
+
+            const ExprResult width = evaluateExpr(texture.widthExpr.toStdString(), context);
+            const ExprResult height = evaluateExpr(texture.heightExpr.toStdString(), context);
+            if (!width.ok || !height.ok) {
+                if (localErrors) {
+                    localErrors->append(QStringLiteral("%1: 纹理 %2 的尺寸表达式求值失败（%3）")
+                                            .arg(name, texture.name,
+                                                 QString::fromStdString(width.ok ? height.error
+                                                                                : width.error)));
+                }
+                continue;
+            }
+            if (width.value < 1.0 || height.value < 1.0) {
+                if (localErrors) {
+                    localErrors->append(QStringLiteral("%1: 纹理 %2 的尺寸必须 >= 1")
+                                            .arg(name, texture.name));
+                }
+                continue;
+            }
+            size = sanitizedSize(width.value, height.value);
+        } else if (!texture.sourceFile.isEmpty()) {
+            size = QSize();
+        }
+
+        m_textures.append(slotEntry);
+        // 文件纹理的尺寸可能来自图片本身
+        if (!texture.sourceFile.isEmpty() && !texture.hasSize) {
+            QString path = texture.sourceFile;
+            if (QFileInfo(path).isRelative()) {
+                path = QFileInfo(m_desc.sourcePath).absoluteDir().filePath(path);
+            }
+            const QImage image(path);
+            if (image.isNull()) {
+                if (localErrors) {
+                    localErrors->append(QStringLiteral("%1: 无法加载 //!SOURCE %2")
+                                            .arg(name, texture.sourceFile));
+                }
+                continue;
+            }
+            size = image.size();
+        }
+        if (!createTexture(texture.name, size, effectiveFormat(texture),
+                           !texture.sourceFile.isEmpty())) {
+            if (localErrors) {
+                localErrors->append(QStringLiteral("%1: 无法创建纹理 %2（%3x%4）")
+                                        .arg(name, texture.name)
+                                        .arg(size.width())
+                                        .arg(size.height()));
+            }
+        }
+    }
+
+    const TextureSlot* output = slot(QStringLiteral("OUTPUT"));
+    if (!output || output->texture == 0) {
+        if (localErrors) {
+            localErrors->append(QStringLiteral("%1: 缺少 OUTPUT 纹理").arg(name));
+        }
+        return false;
+    }
+    return localErrors ? localErrors->isEmpty() : true;
+}
+
+void EffectDrawer::rebindPassTextures()
+{
+    for (int i = 0; i < m_passes.size() && i < m_desc.passes.size(); ++i) {
+        PassRuntime& runtime = m_passes[i];
+        const EffectPass& pass = m_desc.passes.at(i);
+
+        QSize inSize;
+        for (int j = 0; j < pass.in.size() && j < runtime.inputs.size(); ++j) {
+            const TextureSlot* input = slot(pass.in.at(j));
+            if (!input) {
+                continue;
+            }
+            runtime.inputs[j].texture = input->texture;
+            runtime.inputs[j].isInput = input->isInput;
+            if (inSize.isEmpty()) {
+                inSize = input->size;
+            }
+        }
+
+        QSize outSize;
+        for (int j = 0; j < pass.out.size() && j < runtime.outputs.size(); ++j) {
+            const TextureSlot* target = slot(pass.out.at(j));
+            if (!target) {
+                continue;
+            }
+            runtime.outputs[j].texture = target->texture;
+            runtime.outputs[j].glFormat = target->glFormat;
+            if (outSize.isEmpty()) {
+                outSize = target->size;
+            }
+        }
+
+        if (!inSize.isEmpty()) {
+            runtime.inSize = inSize;
+        }
+        if (!outSize.isEmpty()) {
+            runtime.outSize = outSize;
+        }
+        runtime.groupsX = qMax(1, (runtime.outSize.width() + pass.blockX - 1) / qMax(1, pass.blockX));
+        runtime.groupsY = qMax(1, (runtime.outSize.height() + pass.blockY - 1) / qMax(1, pass.blockY));
+    }
+}
+
+bool EffectDrawer::resize(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize,
+                          const QSize& rendererSize, QStringList* errors)
+{
+    QStringList localErrors;
+    auto report = [&](const QString& message) { localErrors.append(message); };
+
+    if (!gl || !m_initialized) {
+        report(QStringLiteral("%1: 无法就地重建（未初始化或没有 GL 上下文）").arg(m_desc.name));
+        if (errors) {
+            *errors += localErrors;
+        }
+        return false;
+    }
+    if (inputSize == m_inputSize && rendererSize == m_rendererSize) {
+        return true;
+    }
+    if (inputSize.width() <= 0 || inputSize.height() <= 0) {
+        report(QStringLiteral("%1: 输入尺寸无效（%2x%3）")
+                   .arg(m_desc.name)
+                   .arg(inputSize.width())
+                   .arg(inputSize.height()));
+        if (errors) {
+            *errors += localErrors;
+        }
+        return false;
+    }
+
+    QString sizeError;
+    const QSize outputSize = computeOutputSize(m_desc, m_option, inputSize, rendererSize, &sizeError);
+    if (!sizeError.isEmpty() || !outputSize.isValid()) {
+        report(sizeError.isEmpty()
+                   ? QStringLiteral("%1: 输出尺寸无效").arg(m_desc.name)
+                   : sizeError);
+        if (errors) {
+            *errors += localErrors;
+        }
+        return false;
+    }
+
+    m_inputSize = inputSize;
+    m_outputSize = outputSize;
+    m_rendererSize = rendererSize;
+    // program 全部复用：只重建纹理（尺寸变了、格式与通道绑定关系不变）。
+    if (!createTextures(&localErrors)) {
+        if (errors) {
+            *errors += localErrors;
+        }
+        release();
+        return false;
+    }
+    m_outputTexture = slot(QStringLiteral("OUTPUT"))->texture;
+    rebindPassTextures();
+    return true;
 }
 
 void EffectDrawer::bindInput(QOpenGLFunctions_4_3_Core* gl, unsigned int inputTexture,

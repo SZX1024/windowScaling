@@ -6,8 +6,41 @@
 #include <QOpenGLFunctions_4_3_Core>
 
 #include <algorithm>
+#include <cstdio>
 
 namespace magpiefx {
+
+namespace {
+
+const char* kAlignmentNames[] = {
+    "topLeft", "topCenter", "topRight", "left",  "center",
+    "right",   "bottomLeft", "bottomCenter", "bottomRight",
+};
+
+} // namespace
+
+QString outputAlignmentName(OutputAlignment alignment)
+{
+    const int index = static_cast<int>(alignment);
+    if (index < 0 || index > 8) {
+        return QStringLiteral("center");
+    }
+    return QString::fromLatin1(kAlignmentNames[index]);
+}
+
+bool outputAlignmentFromName(const QString& name, OutputAlignment* out)
+{
+    const QString lower = name.trimmed().toLower();
+    for (int i = 0; i < 9; ++i) {
+        if (lower == QLatin1String(kAlignmentNames[i])) {
+            if (out) {
+                *out = static_cast<OutputAlignment>(i);
+            }
+            return true;
+        }
+    }
+    return false;
+}
 
 Pipeline::Pipeline() = default;
 
@@ -26,7 +59,7 @@ void Pipeline::setRendererSize(const QSize& size)
         return;
     }
     m_rendererSize = size;
-    m_dirty = true;
+    // 渲染区变化不再整链重建：render() 会走 resizeInPlace()（DEBT-005）。
 }
 
 void Pipeline::setFullscreen(bool fullscreen)
@@ -35,7 +68,14 @@ void Pipeline::setFullscreen(bool fullscreen)
         return;
     }
     m_fullscreen = fullscreen;
+    // 全屏/窗口决定自动追加 Bicubic 的 Fit/Fill，属于链结构变化 -> 退化为整链重建
+    // （不在热路径上：GAP-002 窗口化模式目前未实现）。
     m_dirty = true;
+}
+
+void Pipeline::setOutputAlignment(OutputAlignment alignment)
+{
+    m_alignment = alignment;
 }
 
 bool Pipeline::setChain(const QVector<EffectOption>& chain)
@@ -97,6 +137,100 @@ void Pipeline::destroyQueries()
     m_writeSet = 0;
 }
 
+bool Pipeline::setupTimingQueries(QOpenGLFunctions_4_3_Core* gl)
+{
+    destroyQueries();
+    m_timingEnabled = false;
+    if (!gl || m_syncTiming) {
+        return false;
+    }
+    GLint counterBits = 0;
+    gl->glGetQueryiv(GL_TIME_ELAPSED, GL_QUERY_COUNTER_BITS, &counterBits);
+    if (counterBits <= 0) {
+        return false;
+    }
+    const int passes = totalPasses();
+    if (passes <= 0) {
+        return false;
+    }
+    m_timingEnabled = true;
+    for (int set = 0; set < 2; ++set) {
+        m_queries[set].assign(static_cast<std::size_t>(passes), 0u);
+        gl->glGenQueries(passes, m_queries[set].data());
+        m_setIssued[set] = false;
+        m_setCollected[set] = true;
+    }
+    return true;
+}
+
+//! 链末输出与渲染区不等时自动追加内置 Bicubic（全屏 Fit / 窗口 Fill）。
+bool Pipeline::appendInjectedBicubic(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize)
+{
+    const EffectEntry* bicubic = findEffect(m_catalog, QStringLiteral("Bicubic"));
+    if (!bicubic) {
+        m_errors.append(QStringLiteral("链末输出 %1x%2 与渲染区 %3x%4 不等，需要自动追加 Bicubic，但未找到 Bicubic 效果")
+                            .arg(inputSize.width())
+                            .arg(inputSize.height())
+                            .arg(m_rendererSize.width())
+                            .arg(m_rendererSize.height()));
+        return false;
+    }
+    EffectDesc desc;
+    ParseResult result;
+    if (!loadEffect(*bicubic, &desc, &result)) {
+        m_errors.append(QStringLiteral("自动追加 Bicubic 失败：\n%1").arg(result.toString()));
+        return false;
+    }
+
+    EffectOption option;
+    option.name = QStringLiteral("Bicubic");
+    option.parameters.insert(QStringLiteral("B"), 0.0);
+    option.parameters.insert(QStringLiteral("C"), 0.5);
+    option.scalingType = m_fullscreen ? ScalingType::Fit : ScalingType::Fill;
+
+    auto item = std::make_unique<Item>();
+    item->entry = *bicubic;
+    item->option = option;
+    item->desc = desc;
+    item->injected = true;
+    item->drawer = std::make_unique<EffectDrawer>();
+    QStringList errors;
+    if (!item->drawer->initialize(gl, desc, option, inputSize, m_rendererSize, &errors)) {
+        m_errors += errors;
+        return false;
+    }
+
+    EffectStage stage;
+    stage.name = QStringLiteral("Bicubic(自动)");
+    stage.inputSize = inputSize;
+    stage.outputSize = item->drawer->outputSize();
+    stage.passCount = item->drawer->passCount();
+    stage.injected = true;
+    stage.scalingType = option.scalingType;
+    stage.canScale = desc.canScale;
+    m_stages.append(stage);
+
+    for (const EffectPass& pass : desc.passes) {
+        EffectPassTiming label;
+        label.effect = stage.name;
+        label.pass = pass.index;
+        m_timingLabels.append(label);
+    }
+
+    m_items.push_back(std::move(item));
+    return true;
+}
+
+void Pipeline::logRebuild(const QSize& inputSize, int previousRebuilds)
+{
+    std::printf("[pipeline] 尺寸变化就地重建: rebuilds %d -> %d（builds=%d 未变，program 复用=%d 通道）"
+                " 输入=%dx%d 输出=%dx%d 渲染区=%dx%d\n",
+                previousRebuilds, m_rebuildCount, m_buildCount, totalPasses(), inputSize.width(),
+                inputSize.height(), m_outputSize.width(), m_outputSize.height(),
+                m_rendererSize.width(), m_rendererSize.height());
+    std::fflush(stdout);
+}
+
 bool Pipeline::build(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize)
 {
     m_gl = gl;
@@ -152,6 +286,9 @@ bool Pipeline::build(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize)
         stage.outputSize = item->drawer->outputSize();
         stage.passCount = item->drawer->passCount();
         stage.injected = false;
+        stage.scalingType = option.scalingType;
+        // 效果自带 WIDTH/HEIGHT 时配方层被忽略（GAP-001 / 规格 §7.4）。
+        stage.canScale = desc.canScale;
         m_stages.append(stage);
 
         for (const EffectPass& pass : desc.passes) {
@@ -165,61 +302,7 @@ bool Pipeline::build(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize)
         m_items.push_back(std::move(item));
     }
 
-    // 链末与渲染区不等时自动追加 Bicubic（全屏 Fit / 窗口 Fill）
-    if (m_rendererSize.isValid() && size != m_rendererSize) {
-        const EffectEntry* bicubic = findEffect(m_catalog, QStringLiteral("Bicubic"));
-        EffectDesc desc;
-        if (!bicubic) {
-            m_errors.append(QStringLiteral("链末输出 %1x%2 与渲染区 %3x%4 不等，需要自动追加 Bicubic，但未找到 Bicubic 效果")
-                                .arg(size.width())
-                                .arg(size.height())
-                                .arg(m_rendererSize.width())
-                                .arg(m_rendererSize.height()));
-            return false;
-        }
-        ParseResult result;
-        if (!loadEffect(*bicubic, &desc, &result)) {
-            m_errors.append(QStringLiteral("自动追加 Bicubic 失败：\n%1").arg(result.toString()));
-            return false;
-        }
-
-        EffectOption option;
-        option.name = QStringLiteral("Bicubic");
-        option.parameters.insert(QStringLiteral("B"), 0.0);
-        option.parameters.insert(QStringLiteral("C"), 0.5);
-        option.scalingType = m_fullscreen ? ScalingType::Fit : ScalingType::Fill;
-
-        auto item = std::make_unique<Item>();
-        item->entry = *bicubic;
-        item->option = option;
-        item->desc = desc;
-        item->injected = true;
-        item->drawer = std::make_unique<EffectDrawer>();
-        QStringList errors;
-        if (!item->drawer->initialize(gl, desc, option, size, m_rendererSize, &errors)) {
-            m_errors += errors;
-            return false;
-        }
-
-        EffectStage stage;
-        stage.name = QStringLiteral("Bicubic(自动)");
-        stage.inputSize = size;
-        stage.outputSize = item->drawer->outputSize();
-        stage.passCount = item->drawer->passCount();
-        stage.injected = true;
-        m_stages.append(stage);
-
-        for (const EffectPass& pass : desc.passes) {
-            EffectPassTiming label;
-            label.effect = stage.name;
-            label.pass = pass.index;
-            m_timingLabels.append(label);
-        }
-
-        m_items.push_back(std::move(item));
-    }
-
-    // GPU 计时查询（GL_TIME_ELAPSED，双缓冲异步采集）
+    // GPU 计时模式探测（软件渲染器退化为逐通道 glFinish）
     {
         const char* rendererPtr = reinterpret_cast<const char*>(gl->glGetString(GL_RENDERER));
         m_renderer = rendererPtr ? QString::fromLatin1(rendererPtr) : QString();
@@ -232,26 +315,112 @@ bool Pipeline::build(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize)
         }
     }
 
-    GLint counterBits = 0;
-    gl->glGetQueryiv(GL_TIME_ELAPSED, GL_QUERY_COUNTER_BITS, &counterBits);
-    if (!m_syncTiming && counterBits > 0) {
-        const int passes = totalPasses();
-        if (passes > 0) {
-            m_timingEnabled = true;
-            for (int set = 0; set < 2; ++set) {
-                m_queries[set].assign(static_cast<std::size_t>(passes), 0u);
-                gl->glGenQueries(passes, m_queries[set].data());
-                m_setIssued[set] = false;
-                m_setCollected[set] = true;
-            }
+    if (m_rendererSize.isValid() && size != m_rendererSize) {
+        if (!appendInjectedBicubic(gl, size)) {
+            return false;
         }
+        size = m_items.back()->drawer->outputSize();
     }
+
+    setupTimingQueries(gl);
 
     m_built = true;
     m_dirty = false;
     m_builtInputSize = inputSize;
     m_builtRendererSize = m_rendererSize;
     m_builtFullscreen = m_fullscreen;
+    m_outputTexture = m_items.empty() ? 0 : m_items.back()->drawer->outputTexture();
+    m_outputSize = size;
+    ++m_buildCount;
+    std::printf("[pipeline] build #%d 通道=%d 输入=%dx%d 输出=%dx%d\n", m_buildCount, totalPasses(),
+                inputSize.width(), inputSize.height(), size.width(), size.height());
+    std::fflush(stdout);
+    return true;
+}
+
+bool Pipeline::resizeInPlace(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize)
+{
+    m_gl = gl;
+    m_errors.clear();
+
+    if (m_items.empty()) {
+        m_builtInputSize = inputSize;
+        m_builtRendererSize = m_rendererSize;
+        m_builtFullscreen = m_fullscreen;
+        m_outputSize = inputSize;
+        return true;
+    }
+
+    const int passesBefore = totalPasses();
+    const int chainCount = m_chainOptions.size();
+    if (m_items.size() < static_cast<std::size_t>(chainCount)) {
+        return false;
+    }
+
+    QSize size = inputSize;
+    for (int i = 0; i < chainCount; ++i) {
+        Item* item = m_items[static_cast<std::size_t>(i)].get();
+        QStringList errors;
+        if (!item->drawer->resize(gl, size, m_rendererSize, &errors)) {
+            m_errors += errors;
+            return false;
+        }
+        if (i < m_stages.size()) {
+            m_stages[i].inputSize = size;
+            m_stages[i].outputSize = item->drawer->outputSize();
+        }
+        size = item->drawer->outputSize();
+    }
+
+    const bool needInject = m_rendererSize.isValid() && size != m_rendererSize;
+    const bool hasInject = m_items.size() > static_cast<std::size_t>(chainCount);
+    if (needInject) {
+        if (hasInject) {
+            Item* injected = m_items[static_cast<std::size_t>(chainCount)].get();
+            QStringList errors;
+            if (!injected->drawer->resize(gl, size, m_rendererSize, &errors)) {
+                m_errors += errors;
+                return false;
+            }
+            if (chainCount < m_stages.size()) {
+                m_stages[chainCount].inputSize = size;
+                m_stages[chainCount].outputSize = injected->drawer->outputSize();
+            }
+        } else {
+            // 结构变化（需要新追加 Bicubic）：这条效果的 program 要新编译一次。
+            if (!appendInjectedBicubic(gl, size)) {
+                return false;
+            }
+        }
+        size = m_items.back()->drawer->outputSize();
+    } else if (hasInject) {
+        Item* injected = m_items[static_cast<std::size_t>(chainCount)].get();
+        if (injected->drawer) {
+            injected->drawer->release();
+        }
+        m_items.pop_back();
+        if (m_stages.size() > chainCount) {
+            m_stages.removeLast();
+        }
+        while (m_timingLabels.size() > totalPasses()) {
+            m_timingLabels.removeLast();
+        }
+    }
+
+    if (totalPasses() != passesBefore) {
+        setupTimingQueries(gl);
+    }
+
+    m_outputTexture = m_items.empty() ? 0 : m_items.back()->drawer->outputTexture();
+    m_outputSize = size;
+    m_built = true;
+    m_dirty = false;
+    m_builtInputSize = inputSize;
+    m_builtRendererSize = m_rendererSize;
+    m_builtFullscreen = m_fullscreen;
+    const int previousRebuilds = m_rebuildCount;
+    ++m_rebuildCount;
+    logRebuild(inputSize, previousRebuilds);
     return true;
 }
 
@@ -303,10 +472,18 @@ bool Pipeline::render(QOpenGLFunctions_4_3_Core* gl, unsigned int inputTexture, 
         return true;
     }
 
-    if (!m_built || m_dirty || inputSize != m_builtInputSize || m_rendererSize != m_builtRendererSize
-        || m_fullscreen != m_builtFullscreen) {
+    if (!m_built || m_dirty) {
         if (!build(gl, inputSize)) {
             return false;
+        }
+    } else if (inputSize != m_builtInputSize || m_rendererSize != m_builtRendererSize
+               || m_fullscreen != m_builtFullscreen) {
+        // 尺寸变化只重建纹理、复用已编译 program（DEBT-005）；就地重建失败才整链重来。
+        if (!resizeInPlace(gl, inputSize)) {
+            m_errors.clear();
+            if (!build(gl, inputSize)) {
+                return false;
+            }
         }
     }
 

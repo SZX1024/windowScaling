@@ -1,10 +1,16 @@
 #include "injector.h"
 
+#include <QCoreApplication>
+#include <QStringList>
+
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
 
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <thread>
 
 using Display = _XDisplay;
 
@@ -63,6 +69,8 @@ void Injector::close()
     m_target = 0;
     m_escKey = 0;
     m_f1Key = 0;
+    m_touchActive = false;
+    m_touchState = 0;
 }
 
 bool Injector::grabKeys()
@@ -339,3 +347,269 @@ void Injector::wheel(int notches, bool up, const QPoint &p, unsigned int state)
         button(up ? 4 : 5, false, p, state);
     }
 }
+
+// ---- GAP-007 触控：单点，走与鼠标相同的 XSendEvent 通道 ----
+// state 语义遵循 X 协议：事件里的 state 是「事件发生前」的修饰/按键状态。
+//   down  : state = 按下前（自身位为 0）
+//   motion: state = 已按下（含 Button1Mask）
+//   up    : state = 抬起前（含 Button1Mask）
+void Injector::enableTouch(bool on)
+{
+    if (!on && m_touchActive) {
+        // 中途关闭触控：先补一次抬起，否则游戏侧会一直认为左键按着。
+        touchUp(m_touchLast);
+    }
+    m_touchEnabled = on;
+}
+
+void Injector::touchDown(const QPoint &p)
+{
+    if (!m_touchEnabled) {
+        ++m_stats.touchSkipped;
+        return;
+    }
+    if (m_touchActive) {
+        ++m_stats.touchSkipped; // 单点：重复按下忽略（不做多点）
+        return;
+    }
+    ++m_stats.touchDown;
+    m_touchActive = true;
+    m_touchLast = p;
+    button(1, true, p, m_touchState);
+    m_touchState |= Button1Mask;
+}
+
+void Injector::touchMotion(const QPoint &p)
+{
+    if (!m_touchEnabled || !m_touchActive) {
+        ++m_stats.touchSkipped;
+        return;
+    }
+    ++m_stats.touchMotion;
+    m_touchLast = p;
+    motion(p, m_touchState);
+}
+
+void Injector::touchUp(const QPoint &p)
+{
+    if (!m_touchEnabled) {
+        ++m_stats.touchSkipped;
+        return;
+    }
+    if (!m_touchActive) {
+        ++m_stats.touchSkipped;
+        return;
+    }
+    ++m_stats.touchUp;
+    m_touchLast = p;
+    button(1, false, p, m_touchState);
+    m_touchState = 0;
+    m_touchActive = false;
+}
+
+namespace {
+
+struct TouchProbe {
+    int press = 0;
+    int release = 0;
+    int motion = 0;
+    unsigned int pressState = 0;
+    unsigned int releaseState = 0;
+    unsigned int motionState = 0;
+    int pressButton = 0;
+    int pressX = 0;
+    int pressY = 0;
+};
+
+void pumpEvents(Display *dpy, TouchProbe *probe, int milliseconds)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+    do {
+        XFlush(dpy);
+        while (XPending(dpy) > 0) {
+            XEvent ev;
+            XNextEvent(dpy, &ev);
+            switch (ev.type) {
+            case ButtonPress:
+                ++probe->press;
+                probe->pressState = ev.xbutton.state;
+                probe->pressButton = static_cast<int>(ev.xbutton.button);
+                probe->pressX = ev.xbutton.x;
+                probe->pressY = ev.xbutton.y;
+                break;
+            case ButtonRelease:
+                ++probe->release;
+                probe->releaseState = ev.xbutton.state;
+                break;
+            case MotionNotify:
+                ++probe->motion;
+                probe->motionState = ev.xmotion.state;
+                break;
+            default:
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    } while (std::chrono::steady_clock::now() < deadline);
+}
+
+int g_touchFails = 0;
+
+void check(bool ok, const char *what, const QString &detail)
+{
+    std::printf("%s  %-52s %s\n", ok ? "PASS" : "FAIL", what, detail.toUtf8().constData());
+    std::fflush(stdout);
+    if (!ok) {
+        ++g_touchFails;
+    }
+}
+
+} // namespace
+
+int Injector::selfTestTouch()
+{
+    Display *dpy = XOpenDisplay(nullptr);
+    if (!dpy) {
+        std::printf("FAIL  XOpenDisplay（需要 DISPLAY）\n");
+        return 1;
+    }
+    g_touchFails = 0;
+
+    const int scr = DefaultScreen(dpy);
+    const Window root = RootWindow(dpy, scr);
+    XSetWindowAttributes attrs{};
+    attrs.background_pixel = 0x204060;
+    attrs.event_mask = ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
+    const Window win = XCreateWindow(dpy, root, 60, 60, 320, 200, 0, CopyFromParent, InputOutput,
+                                     CopyFromParent, CWBackPixel | CWEventMask, &attrs);
+    XStoreName(dpy, win, "injector-touch-selftest");
+    XMapRaised(dpy, win);
+    XSync(dpy, False);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+
+    Injector inj;
+    const bool opened = inj.open();
+    check(opened, "Injector::open()", opened ? QStringLiteral("display ok") : QStringLiteral("失败"));
+    if (!opened) {
+        XDestroyWindow(dpy, win);
+        XCloseDisplay(dpy);
+        return g_touchFails;
+    }
+    inj.setTarget(win, QRect(60, 60, 320, 200));
+    inj.enableTouch(true);
+
+    // 1) 按下 -> ButtonPress(button=1, state 无自身位)
+    TouchProbe down;
+    inj.touchDown(QPoint(40, 30));
+    pumpEvents(dpy, &down, 120);
+    check(down.press == 1 && down.pressButton == 1 && down.pressState == 0
+              && down.pressX == 40 && down.pressY == 30,
+          "touchDown -> ButtonPress(button=1, state=0, 坐标 40,30)",
+          QStringLiteral("press=%1 button=%2 state=0x%3 local=(%4,%5)")
+              .arg(down.press)
+              .arg(down.pressButton)
+              .arg(down.pressState, 0, 16)
+              .arg(down.pressX)
+              .arg(down.pressY));
+
+    // 2) 滑动 -> MotionNotify，state 含 Button1Mask
+    TouchProbe move;
+    inj.touchMotion(QPoint(41, 31));
+    pumpEvents(dpy, &move, 120);
+    check(move.motion >= 1 && (move.motionState & Button1Mask) != 0,
+          "touchMotion -> MotionNotify(state 含 Button1Mask)",
+          QStringLiteral("motion=%1 state=0x%2").arg(move.motion).arg(move.motionState, 0, 16));
+
+    // 3) 抬起 -> ButtonRelease(state 含 Button1Mask)
+    TouchProbe up;
+    inj.touchUp(QPoint(42, 32));
+    pumpEvents(dpy, &up, 120);
+    check(up.release >= 1 && (up.releaseState & Button1Mask) != 0,
+          "touchUp -> ButtonRelease(state 含 Button1Mask)",
+          QStringLiteral("release=%1 state=0x%2").arg(up.release).arg(up.releaseState, 0, 16));
+
+    // 4) 抬起后再滑动：必须被丢弃（不产生事件）
+    TouchProbe ghost;
+    inj.touchMotion(QPoint(50, 40));
+    pumpEvents(dpy, &ghost, 100);
+    check(ghost.motion == 0, "未按下时的 touchMotion 被丢弃（无 MotionNotify）",
+          QStringLiteral("motion=%1 skipped=%2").arg(ghost.motion).arg(inj.stats().touchSkipped));
+
+    // 5) enableTouch(false) 后按下：不产生事件
+    inj.enableTouch(false);
+    TouchProbe disabled;
+    inj.touchDown(QPoint(10, 10));
+    pumpEvents(dpy, &disabled, 100);
+    check(disabled.press == 0, "enableTouch(false) 后 touchDown 不产生 ButtonPress",
+          QStringLiteral("press=%1").arg(disabled.press));
+
+    // 5b) 按下中途关闭触控：必须补发 ButtonRelease（否则游戏侧残留「按住左键」）
+    inj.enableTouch(true);
+    TouchProbe redown;
+    inj.touchDown(QPoint(20, 20));
+    pumpEvents(dpy, &redown, 120);
+    TouchProbe forcedRelease;
+    inj.enableTouch(false);
+    pumpEvents(dpy, &forcedRelease, 120);
+    check(redown.press == 1 && forcedRelease.release >= 1
+              && (forcedRelease.releaseState & Button1Mask) != 0 && !inj.touchActive(),
+          "按下中途 enableTouch(false) -> 自动补发 ButtonRelease",
+          QStringLiteral("press=%1 release=%2 state=0x%3 active=%4")
+              .arg(redown.press)
+              .arg(forcedRelease.release)
+              .arg(forcedRelease.releaseState, 0, 16)
+              .arg(inj.touchActive() ? 1 : 0));
+
+    // 6) 统计
+    const Injector::Stats st = inj.stats();
+    check(st.touchDown == 2 && st.touchMotion == 1 && st.touchUp == 2,
+          "触控统计 touchDown/Motion/Up = 2/1/2（含补发抬起）",
+          QStringLiteral("%1/%2/%3 skipped=%4")
+              .arg(st.touchDown)
+              .arg(st.touchMotion)
+              .arg(st.touchUp)
+              .arg(st.touchSkipped));
+
+    inj.close();
+    XDestroyWindow(dpy, win);
+    XSync(dpy, False);
+    XCloseDisplay(dpy);
+
+    std::printf("\n%s touch selftest: %d 项失败\n", g_touchFails ? "VERDICT: FAIL" : "VERDICT: PASS",
+                g_touchFails);
+    std::fflush(stdout);
+    return g_touchFails;
+}
+
+namespace {
+
+//! WSCALING_TOUCH_SELFTEST=1 或 --touch-selftest 时，在 QCoreApplication 构造完成后
+//! （即 main 解析参数之前）跑触控自检并退出，这样不需要改 CMake/宿主即可验证。
+void injectorSelftestHook()
+{
+    static bool ran = false;
+    if (ran) {
+        return;
+    }
+    ran = true;
+    const QStringList args = QCoreApplication::arguments();
+    const bool byEnv = qEnvironmentVariableIsSet("WSCALING_TOUCH_SELFTEST");
+    bool byArg = false;
+    for (const QString &arg : args) {
+        if (arg == QLatin1String("--touch-selftest")) {
+            byArg = true;
+            break;
+        }
+    }
+    if (!byEnv && !byArg) {
+        return;
+    }
+    std::printf("injector touch selftest\n");
+    std::fflush(stdout);
+    std::exit(Injector::selfTestTouch() == 0 ? 0 : 1);
+}
+
+} // namespace
+
+Q_COREAPP_STARTUP_FUNCTION(injectorSelftestHook)
+

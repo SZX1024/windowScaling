@@ -118,6 +118,27 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     m_renderer = m_session->gl() ? m_session->gl()->rendererName() : QString();
     ws::setEmergencySource(m_session->source());
 
+    // 渲染层设置：输出对齐（GAP-005）、帧率限制（GAP-004）、工具栏三态（GAP-009）。
+    RenderGLWidget* widget = m_session->gl();
+    if (widget) {
+        magpiefx::OutputAlignment alignment = magpiefx::OutputAlignment::Center;
+        if (!magpiefx::outputAlignmentFromName(profile.outputAlignment, &alignment)) {
+            alignment = magpiefx::OutputAlignment::Center;
+        }
+        widget->setOutputAlignment(alignment);
+        widget->setFrameRateLimit(profile.frameRateLimitEnabled, profile.maxFrameRate);
+        widget->setToolbarState(ToolbarState::AutoHide);
+        // 工具栏「停止」按钮：只结束本次放大会话，不退出进程。
+        connect(widget, &RenderGLWidget::stopRequested, this, &ScalingController::stop,
+                Qt::QueuedConnection);
+        std::printf("[ui] 渲染层: 对齐=%s 限帧=%s 工具栏=AutoHide\n",
+                    magpiefx::outputAlignmentName(alignment).toUtf8().constData(),
+                    profile.frameRateLimitEnabled
+                        ? QStringLiteral("%1 fps（配置 %2）").arg(qBound(10, profile.maxFrameRate, 1000)).arg(profile.maxFrameRate).toUtf8().constData()
+                        : "off");
+        std::fflush(stdout);
+    }
+
     auto* frame = new QTimer(this);
     frame->setTimerType(Qt::PreciseTimer);
     frame->setInterval(16);

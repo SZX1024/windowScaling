@@ -25,6 +25,24 @@ struct EffectPassTiming {
     double ms = 0.0;
 };
 
+//! 输出画面在渲染区里的九宫格对齐（对齐 Magpie 语义）。
+//! 链内各效果按渲染区=渲染区尺寸做 Fill/Fit 计算，对齐本身只影响最后的呈现位置；
+//! 数值与配置里的 outputAlignment 字符串一一对应（topLeft/topCenter/.../bottomRight）。
+enum class OutputAlignment {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+};
+
+QString outputAlignmentName(OutputAlignment alignment);
+bool outputAlignmentFromName(const QString& name, OutputAlignment* out);
+
 //! 链上每一级的实际尺寸（含自动追加的 Bicubic）。
 struct EffectStage {
     QString name;
@@ -32,9 +50,13 @@ struct EffectStage {
     QSize outputSize;
     int passCount = 0;
     bool injected = false;
+    //! 配方层缩放类型（GAP-001）。
+    ScalingType scalingType = ScalingType::Normal;
+    //! 效果自带 WIDTH/HEIGHT 时为 false：配方层的 scalingType/scale 被忽略。
+    bool canScale = true;
 };
 
-//! 效果链管线：逐级尺寸、自动补 Bicubic、逐通道 GPU 计时。
+//! 效果链管线：逐级尺寸、自动补 Bicubic、逐通道 GPU 计时、尺寸变化时就地重建纹理。
 //! 所有 GL 调用要求调用方已 makeCurrent。
 class Pipeline {
 public:
@@ -55,6 +77,9 @@ public:
     QSize rendererSize() const { return m_rendererSize; }
     void setFullscreen(bool fullscreen);
     bool fullscreen() const { return m_fullscreen; }
+    //! 输出对齐（GAP-005）。不影响链内尺寸，只影响呈现位置；由 RenderGLWidget 消费。
+    void setOutputAlignment(OutputAlignment alignment);
+    OutputAlignment outputAlignment() const { return m_alignment; }
 
     bool render(QOpenGLFunctions_4_3_Core* gl, unsigned int inputTexture, const QSize& inputSize);
 
@@ -71,6 +96,10 @@ public:
     QString glRenderer() const { return m_renderer; }
     const QStringList& errors() const { return m_errors; }
 
+    //! 整链编译次数 / 尺寸就地重建次数（DEBT-005：尺寸变化不应增加 buildCount）。
+    int buildCount() const { return m_buildCount; }
+    int rebuildCount() const { return m_rebuildCount; }
+
     void release();
 
 private:
@@ -83,6 +112,11 @@ private:
     };
 
     bool build(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize);
+    //! 只重建纹理、复用已编译 program 的尺寸更新路径；失败时调用方退回 build()。
+    bool resizeInPlace(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize);
+    bool appendInjectedBicubic(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize);
+    bool setupTimingQueries(QOpenGLFunctions_4_3_Core* gl);
+    void logRebuild(const QSize& inputSize, int previousRebuilds);
     void destroyQueries();
     int totalPasses() const;
 
@@ -95,6 +129,7 @@ private:
 
     QSize m_rendererSize;
     bool m_fullscreen = true;
+    OutputAlignment m_alignment = OutputAlignment::Center;
 
     QOpenGLFunctions_4_3_Core* m_gl = nullptr;
     std::vector<std::unique_ptr<Item>> m_items;
@@ -108,6 +143,8 @@ private:
     QSize m_builtInputSize;
     QSize m_builtRendererSize;
     bool m_builtFullscreen = true;
+    int m_buildCount = 0;
+    int m_rebuildCount = 0;
 
     unsigned int m_outputTexture = 0;
     QSize m_outputSize;
