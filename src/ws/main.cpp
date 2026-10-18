@@ -9,6 +9,7 @@
 //      [--hud on|off] [--no-damage] [--seconds N] [--list] [--selftest] [--dump-config]
 
 #include "config.h"
+#include "core/settings/settings.h"
 #include "host_app.h"
 #include "state_guard.h"
 #include "ui/main_window.h"
@@ -17,6 +18,8 @@
 
 #include <QApplication>
 #include <QCoreApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSurfaceFormat>
 #include <QStringList>
 #include <QTimer>
@@ -47,7 +50,7 @@ void usage()
         "  --seconds N             运行 N 秒后自动退出\n"
         "  --list                  列出可捕获窗口\n"
         "  --selftest              自建测试窗跑 3 秒自检\n"
-        "  --dump-config           打印生效配置并退出\n"
+        "  --dump-config           打印 config.json 生效内容（含 presetVersion/模式描述）并退出\n"
         "热键: Esc 退出  F1 HUD  F2 循环缩放模式  F3 等比/整数\n");
     std::fflush(stdout);
 }
@@ -244,11 +247,35 @@ int main(int argc, char** argv)
         return 2;
     }
 
+    // --dump-config 打印的就是 GUI 用的 config.json（settings schema）。
+    // 必须早于 legacy 配置加载：否则首次运行会被旧 schema 抢先写盘，把预设迁移挤掉。
+    if (options.dumpConfig) {
+        ws::settings::AppSettings settings;
+        ws::settings::LoadReport report;
+        QString configError;
+        ws::settings::loadSettings(&settings, &configError, &report);
+        if (!configError.isEmpty()) {
+            std::fprintf(stderr, "ws: %s\n", configError.toUtf8().constData());
+        }
+        if (!report.backupPath.isEmpty()) {
+            std::fprintf(stderr,
+                         "ws: 旧配置（presetVersion=%d）已备份为 %s，缩放模式已按内置预设替换为 %d 条\n",
+                         report.previousVersion, report.backupPath.toUtf8().constData(),
+                         int(report.modeNames.size()));
+        }
+        std::printf("%s",
+                    QJsonDocument(ws::settings::settingsToJson(settings))
+                        .toJson(QJsonDocument::Indented)
+                        .constData());
+        std::fflush(stdout);
+        return 0;
+    }
+
     // 只有 CLI 路径才读 legacy 配置：GUI 路径由 src/core/settings 独占 config.json，
     // 否则首次运行会被旧 schema 抢先写盘。
     ws::Config config;
     const bool needLegacyConfig =
-        options.dumpConfig || options.selftest || options.p1Selftest || cliExplicit;
+        options.selftest || options.p1Selftest || cliExplicit;
     if (needLegacyConfig) {
         QString configError;
         ws::loadConfig(&config, &configError);
@@ -281,11 +308,6 @@ int main(int argc, char** argv)
         }
     }
 
-    if (options.dumpConfig) {
-        std::printf("%s", ws::configToJson(config).toUtf8().constData());
-        std::fflush(stdout);
-        return 0;
-    }
     if (options.list) {
         return ws::runList();
     }

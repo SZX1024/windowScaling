@@ -2,6 +2,7 @@
 
 #include "profile_matcher.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -11,6 +12,8 @@
 #include <QJsonParseError>
 #include <QSaveFile>
 #include <QStringList>
+
+#include <initializer_list>
 
 namespace ws::settings {
 namespace {
@@ -194,6 +197,22 @@ QJsonObject shortcutsToJson(const Shortcuts& shortcuts)
     return object;
 }
 
+//! 迁移备份路径：config.json.bak-v1；已存在则加时间戳后缀（仍有冲突再加序号）。
+QString backupFilePath(const QString& path)
+{
+    const QString base = path + QStringLiteral(".bak-v1");
+    if (!QFileInfo::exists(base)) {
+        return base;
+    }
+    const QString stamp =
+        QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    QString candidate = QStringLiteral("%1-%2").arg(base, stamp);
+    for (int i = 2; QFileInfo::exists(candidate); ++i) {
+        candidate = QStringLiteral("%1-%2-%3").arg(base, stamp).arg(i);
+    }
+    return candidate;
+}
+
 Shortcuts shortcutsFromJson(const QJsonObject& object)
 {
     Shortcuts shortcuts;
@@ -226,6 +245,70 @@ QString settingsFilePath()
     return QDir(configDirectory()).absoluteFilePath(QStringLiteral("config.json"));
 }
 
+QVector<ScalingMode> builtinScalingModes()
+{
+    const auto preset = [](const QString& name, const QString& description,
+                           std::initializer_list<const char*> effects) {
+        ScalingMode mode;
+        mode.name = name;
+        mode.description = description;
+        mode.effects.reserve(int(effects.size()));
+        for (const char* effect : effects) {
+            EffectEntry entry; // scalingType 缺省 Fit：固定尺寸效果该字段无效，插值效果按 Fit 铺满。
+            entry.effect = QString::fromLatin1(effect);
+            mode.effects.append(entry);
+        }
+        return mode;
+    };
+
+    QVector<ScalingMode> modes;
+    modes.reserve(12);
+    // 第 0 条保留原有「默认（Bilinear）」，不删。
+    modes.append(preset(QStringLiteral("默认"), QString(), {"Bilinear"}));
+    modes.append(preset(QStringLiteral("燃烧我的5090！！！"),
+                        QStringLiteral("4K 屏玩 720p 及以下游戏；CuNNy-8x32 连跑两遍，显存与耗时都极高"),
+                        {"CuNNy2/CuNNy-8x32-NVL", "CuNNy2/CuNNy-8x32-NVL",
+                         "Anime4K/Anime4K_Restore_UL", "Lanczos"}));
+    modes.append(preset(QStringLiteral("至尊"),
+                        QStringLiteral("仅 4K 屏玩 720p 或以下的游戏；算法过度会使画面模糊"),
+                        {"CuNNy2/CuNNy-4x24-NVL", "Lanczos", "Anime4K/Anime4K_Restore_UL",
+                         "CuNNy2/CuNNy-4x24-NVL"}));
+    modes.append(preset(QStringLiteral("终极"),
+                        QStringLiteral("仅 4K 屏玩 720p 或以下的游戏；算法过度会使画面模糊"),
+                        {"CuNNy2/CuNNy-4x16-NVL", "Lanczos", "Anime4K/Anime4K_Restore_L",
+                         "CuNNy2/CuNNy-4x16-NVL"}));
+    modes.append(preset(QStringLiteral("超级"),
+                        QStringLiteral("仅 4K 屏玩 720p 或以下的游戏；算法过度会使画面模糊"),
+                        {"CuNNy2/CuNNy-3x12-NVL", "Lanczos", "Anime4K/Anime4K_Restore_L",
+                         "CuNNy2/CuNNy-3x12-NVL"}));
+    modes.append(preset(QStringLiteral("最高"),
+                        QStringLiteral("2K 及以下屏幕，或 4K 屏玩 1080p 游戏"),
+                        {"CuNNy2/CuNNy-8x32-NVL", "Anime4K/Anime4K_Restore_UL", "Lanczos"}));
+    modes.append(preset(QStringLiteral("超高"), QStringLiteral("2K 及以下屏幕"),
+                        {"CuNNy2/CuNNy-4x16-NVL", "Lanczos", "Anime4K/Anime4K_Restore_VL"}));
+    modes.append(preset(QStringLiteral("较高"), QStringLiteral("2K 及以下屏幕"),
+                        {"CuNNy2/CuNNy-3x12-NVL", "Lanczos", "Anime4K/Anime4K_Restore_L"}));
+    modes.append(preset(QStringLiteral("高"), QStringLiteral("2K 及以下屏幕"),
+                        {"CuNNy2/CuNNy-fast-NVL", "Bicubic", "Anime4K/Anime4K_Restore_Soft_M"}));
+    modes.append(preset(QStringLiteral("组合"), QStringLiteral("2K 及以下屏幕"),
+                        {"CuNNy2/CuNNy-faster-NVL", "Bicubic",
+                         "Anime4K/Anime4K_Restore_Soft_S"}));
+    modes.append(preset(QStringLiteral("轻量化"), QStringLiteral("低配/集显"),
+                        {"Bicubic", "Anime4K/Anime4K_Restore_Soft_S"}));
+    modes.append(preset(QStringLiteral("超轻量化"), QStringLiteral("低配/集显"),
+                        {"CuNNy2/CuNNy-faster-NVL", "Bicubic"}));
+    return modes;
+}
+
+void applyBuiltinScalingModes(AppSettings* settings)
+{
+    if (!settings) {
+        return;
+    }
+    settings->scalingModes = builtinScalingModes();
+    settings->presetVersion = kPresetVersion;
+}
+
 AppSettings defaultSettings()
 {
     AppSettings settings;
@@ -233,11 +316,7 @@ AppSettings defaultSettings()
     EffectEntry bilinear;
     bilinear.effect = QStringLiteral("Bilinear");
     settings.chain = {bilinear};
-
-    ScalingMode mode;
-    mode.name = QStringLiteral("默认");
-    mode.effects = {bilinear};
-    settings.scalingModes = {mode};
+    settings.scalingModes = builtinScalingModes();
 
     Profile profile;
     profile.name = QStringLiteral("默认");
@@ -253,6 +332,7 @@ QJsonObject settingsToJson(const AppSettings& settings)
 {
     QJsonObject root;
     root.insert(QStringLiteral("version"), settings.version);
+    root.insert(QStringLiteral("presetVersion"), settings.presetVersion);
     root.insert(QStringLiteral("language"), settings.language);
     root.insert(QStringLiteral("theme"), settings.theme);
     root.insert(QStringLiteral("showTray"), settings.showTray);
@@ -273,6 +353,7 @@ QJsonObject settingsToJson(const AppSettings& settings)
     for (const ScalingMode& mode : settings.scalingModes) {
         QJsonObject object;
         object.insert(QStringLiteral("name"), mode.name);
+        object.insert(QStringLiteral("description"), mode.description);
         object.insert(QStringLiteral("effects"), effectsToJson(mode.effects));
         modes.append(object);
     }
@@ -297,6 +378,8 @@ bool settingsFromJson(const QJsonObject& root, AppSettings* out, QString* error)
 
     AppSettings settings = defaultSettings();
     settings.version = root.value(QStringLiteral("version")).toInt(1);
+    // 缺省 0（旧配置没有该字段）-> 触发一次预设迁移。
+    settings.presetVersion = root.value(QStringLiteral("presetVersion")).toInt(0);
 
     const auto readText = [&root](const char* key, QString* target) {
         const QString value = root.value(QLatin1String(key)).toString().trimmed();
@@ -354,6 +437,7 @@ bool settingsFromJson(const QJsonObject& root, AppSettings* out, QString* error)
         if (mode.name.isEmpty()) {
             continue;
         }
+        mode.description = object.value(QStringLiteral("description")).toString().trimmed();
         mode.effects = effectsFromJson(object.value(QStringLiteral("effects")));
         modes.append(mode);
     }
@@ -390,7 +474,7 @@ bool settingsFromJson(const QJsonObject& root, AppSettings* out, QString* error)
     return true;
 }
 
-bool loadSettings(AppSettings* out, QString* error)
+bool loadSettings(AppSettings* out, QString* error, LoadReport* report)
 {
     const QString path = settingsFilePath();
     const AppSettings defaults = defaultSettings();
@@ -433,6 +517,37 @@ bool loadSettings(AppSettings* out, QString* error)
                          .arg(path, parseMessage);
         }
         return false;
+    }
+
+    // 「覆盖预设」语义：旧配置（presetVersion < kPresetVersion）先备份原文件，
+    // 再用内置社区预设整表替换缩放模式；其它设置保持不变。
+    if (out->presetVersion >= kPresetVersion) {
+        return true;
+    }
+    const QString backup = backupFilePath(path);
+    if (!QFile::copy(path, backup)) {
+        // 备份失败时绝不覆盖用户配置：保留已解析结果，下次启动再试。
+        if (error) {
+            *error = QStringLiteral("%1 的预设版本为 %2（需要 %3），但备份到 %4 失败，"
+                                    "缩放模式未改动")
+                         .arg(path)
+                         .arg(out->presetVersion)
+                         .arg(kPresetVersion)
+                         .arg(backup);
+        }
+        return true;
+    }
+    const int previousVersion = out->presetVersion;
+    applyBuiltinScalingModes(out);
+    QString saveError;
+    if (!saveSettings(*out, &saveError) && error) {
+        *error = QStringLiteral("已用内置预设替换缩放模式（原文件备份为 %1），但写回失败：%2")
+                     .arg(backup, saveError);
+    }
+    if (report) {
+        report->backupPath = backup;
+        report->modeNames = scalingModeNames(*out);
+        report->previousVersion = previousVersion;
     }
     return true;
 }

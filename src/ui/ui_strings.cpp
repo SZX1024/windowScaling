@@ -219,6 +219,20 @@ const QVector<Entry>& table()
          QStringLiteral("Cannot delete the only profile")},
         {"msg.lastMode", QStringLiteral("不能删除唯一的缩放模式"),
          QStringLiteral("Cannot delete the only scaling mode")},
+
+        {"modes.description", QStringLiteral("描述"), QStringLiteral("Description")},
+        {"modes.description.ph", QStringLiteral("可选：适用场景说明（显示在模式列表第二行）"),
+         QStringLiteral("Optional: when to use this mode (shown as the second line)")},
+        {"modes.restoreBuiltin", QStringLiteral("恢复内置预设"),
+         QStringLiteral("Restore built-in presets")},
+        {"modes.restoreConfirm",
+         QStringLiteral("用内置社区预设替换当前缩放模式列表？\n\n"
+                        "当前列表里的自定义模式会被移除；配置档与其它设置不受影响"),
+         QStringLiteral("Replace the current scaling modes with the built-in community "
+                        "presets?\n\nCustom modes in the list are removed; profiles and other "
+                        "settings are untouched")},
+        {"modes.restoreDone", QStringLiteral("已恢复内置预设：共 %1 条"),
+         QStringLiteral("Built-in presets restored: %1 modes")},
     };
     return entries;
 }

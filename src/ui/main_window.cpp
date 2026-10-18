@@ -11,6 +11,7 @@
 
 #include <QApplication>
 #include <QCloseEvent>
+#include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -61,7 +62,8 @@ MainWindow::MainWindow(QWidget* parent)
     m_catalog.rescan();
 
     QString error;
-    const bool loaded = ws::settings::loadSettings(&m_settings, &error);
+    ws::settings::LoadReport report;
+    const bool loaded = ws::settings::loadSettings(&m_settings, &error, &report);
     if (!error.isEmpty()) {
         m_loadWarning = error;
         std::fprintf(stderr, "ws: %s\n", error.toUtf8().constData());
@@ -107,6 +109,14 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_idleShortcuts, &ws::Shortcuts::registrationFailed, this,
             &MainWindow::reportShortcutFailure);
     applyIdleShortcuts();
+
+    // 预设迁移：旧配置已备份并换成内置社区预设（loadSettings 内完成）。
+    if (!report.backupPath.isEmpty()) {
+        notify(QStringLiteral("缩放模式已按内置社区预设替换为 %1 条；原配置备份为 %2")
+                   .arg(report.modeNames.size())
+                   .arg(QFileInfo(report.backupPath).fileName()),
+               false);
+    }
 
     // DEBT-001：上次异常退出的残留状态提示（main.cpp 已同时写到 stderr）。
     const QString staleNotice = ws::staleStateNotice();

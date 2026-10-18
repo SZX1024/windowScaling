@@ -30,12 +30,13 @@
 | 多 pass + 中间纹理 + 采样器状态 | 同 | ✅ | 中间纹理 FORMAT/SOURCE 均支持 |
 | 链末自动补 Bicubic | 同 | ✅ | 尺寸不等时自动追加 |
 | 效果参数自动生成 UI | 同（float→滑杆、bool→开关、int→滑杆） | ✅ | 按 `EffectDesc::params` 生成 |
-| **内置效果数量** | **4 个**（Bilinear/Bicubic/CAS/Deband） | ⛔ | 原版 117 个（Anime4K 27、RAVU 26、CuNNy 9、xBRZ 6、CRT 5、SMAA 4…） |
+| **内置效果数量** | **34 个**（Bilinear/Bicubic/CAS/Deband/Lanczos + 移植 Anime4K 18 + CuNNy2 9 + FSR 2） | ⚠️ | 原版 117 个；剩余主要是 RAVU 26、NNEDI3 10、xBRZ 7、CRT 5、SMAA 4、Sharpen 4 等 |
 | FP16 双版本（CAPABILITY FP16） | 忽略 | ⛔ | GL 侧一律 float32 |
 | MRT（一通道多输出） | PS 风格不支持 | ⛔ | 引擎解析期报错 |
 | 效果编译缓存（`cache\` 目录） | 只运行期编译，无磁盘缓存 | ⛔ | 冷启动要重编（4 个效果约 0.1–0.3s） |
 | 内联效果参数（编译期常量折叠） | 无 | ⛔ | 原版可把参数折进 shader 提性能 |
 | 效果导入/导出（配置搬运） | 无 | ⛔ | 原版 ScalingModesPage 有 Export/Import |
+| 内置缩放模式预设 | **12 条**（默认 + 11 条社区预设，带描述） | ✅ | 覆盖式写入：旧配置备份为 `config.json.bak-v1` 后替换；界面有「恢复内置预设」 |
 | 截图导出中间 pass 结果 | 无 | ⛔ | 原版可从任意 pass 输出导出 DDS |
 
 ## C. 捕获

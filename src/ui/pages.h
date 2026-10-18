@@ -69,6 +69,7 @@ private:
     void createMode();
     void renameMode();
     void deleteMode();
+    void restoreBuiltinModes();
 
     ws::settings::AppSettings* m_settings = nullptr;
     const EffectCatalog* m_catalog = nullptr;

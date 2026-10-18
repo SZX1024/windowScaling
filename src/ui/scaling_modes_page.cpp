@@ -6,11 +6,11 @@
 #include <QComboBox>
 #include <QCursor>
 #include <QDialog>
+#include <QFontMetrics>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QHBoxLayout>
-#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -31,6 +31,48 @@ const char* kScalingDescs[] = {"modes.fit.desc", "modes.fill.desc", "modes.facto
                                "modes.absolute.desc"};
 
 const int kScalingTypeCount = 4;
+
+const int kModesListWidth = 320;
+//! 描述换行用的文本宽度（略小于实际可用宽度 -> 行高只会偏大，不会压掉一行）。
+const int kModeDescriptionWidth = 272;
+
+//! 列表项内容：第一行名称，第二行灰色小字描述（描述为空则只有名称）。
+QWidget* makeModeItem(const ws::settings::ScalingMode& mode, QWidget* parent, int* heightOut)
+{
+    auto* host = new QWidget(parent);
+    // 点击穿到 viewport：列表项选择/键盘导航照旧，item widget 只负责画字。
+    host->setAttribute(Qt::WA_TransparentForMouseEvents);
+    auto* column = new QVBoxLayout(host);
+    column->setContentsMargins(8, 5, 8, 5);
+    column->setSpacing(1);
+
+    auto* name = new QLabel(mode.name, host);
+    column->addWidget(name);
+
+    int height = QFontMetrics(name->font()).height();
+    if (!mode.description.isEmpty()) {
+        QLabel* description = secondaryLabel(mode.description, host);
+        QFont font = description->font();
+        const qreal size = font.pointSizeF();
+        if (size > 1.5) {
+            font.setPointSizeF(size - 1.0);
+        }
+        description->setFont(font);
+        description->setWordWrap(true);
+        column->addWidget(description);
+        height += 1
+                  + QFontMetrics(font)
+                        .boundingRect(QRect(0, 0, kModeDescriptionWidth, 10000),
+                                      Qt::TextWordWrap, mode.description)
+                        .height();
+    }
+    height += 10; // 上下内容边距
+    host->setFixedHeight(height);
+    if (heightOut) {
+        *heightOut = height;
+    }
+    return host;
+}
 
 int scalingTypeIndex(const QString& type)
 {
@@ -296,13 +338,14 @@ private:
     QVector<Row> m_rows;
 };
 
-//! 新建：名称 + 复制自。
-class NewModeDialog : public QDialog {
+//! 新建 / 重命名：名称 + 可选描述（新建时另有「复制自」）。
+class ModeDialog : public QDialog {
 public:
-    explicit NewModeDialog(const QStringList& sources, QWidget* parent)
+    ModeDialog(const QString& title, const QString& name, const QString& description,
+               const QStringList* sources, QWidget* parent)
         : QDialog(parent)
     {
-        setWindowTitle(text("modes.new"));
+        setWindowTitle(title);
         setModal(true);
         setMinimumWidth(360);
 
@@ -312,13 +355,18 @@ public:
 
         auto* form = new QFormLayout();
         form->setLabelAlignment(Qt::AlignLeft);
-        m_name = new QLineEdit(this);
+        m_name = new QLineEdit(name, this);
         m_name->setPlaceholderText(text("modes.name"));
         form->addRow(text("modes.name"), m_name);
-        m_source = new QComboBox(this);
-        m_source->addItem(text("none"));
-        m_source->addItems(sources);
-        form->addRow(text("modes.copyFrom"), m_source);
+        m_description = new QLineEdit(description, this);
+        m_description->setPlaceholderText(text("modes.description.ph"));
+        form->addRow(text("modes.description"), m_description);
+        if (sources) {
+            m_source = new QComboBox(this);
+            m_source->addItem(text("none"));
+            m_source->addItems(*sources);
+            form->addRow(text("modes.copyFrom"), m_source);
+        }
         layout->addLayout(form);
 
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -327,13 +375,16 @@ public:
         connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         layout->addWidget(buttons);
+        m_name->setFocus();
     }
 
     QString name() const { return m_name->text().trimmed(); }
-    int sourceIndex() const { return m_source->currentIndex() - 1; }
+    QString description() const { return m_description->text().trimmed(); }
+    int sourceIndex() const { return m_source ? m_source->currentIndex() - 1 : -1; }
 
 private:
     QLineEdit* m_name = nullptr;
+    QLineEdit* m_description = nullptr;
     QComboBox* m_source = nullptr;
 };
 
@@ -362,7 +413,7 @@ ScalingModesPage::ScalingModesPage(ws::settings::AppSettings* settings,
     leftLayout->setSpacing(8);
 
     m_modes = new QListWidget(left);
-    m_modes->setFixedWidth(220);
+    m_modes->setFixedWidth(kModesListWidth);
     m_modes->setMinimumHeight(320);
     leftLayout->addWidget(m_modes, 1);
 
@@ -377,6 +428,10 @@ ScalingModesPage::ScalingModesPage(ws::settings::AppSettings* settings,
     buttons->addWidget(deleteButton);
     buttons->addStretch(1);
     leftLayout->addLayout(buttons);
+
+    // 「覆盖预设」语义：一键把缩放模式列表换回内置社区预设（不动配置档等其它设置）。
+    auto* restoreButton = new QPushButton(text("modes.restoreBuiltin"), left);
+    leftLayout->addWidget(restoreButton);
 
     auto* right = new QWidget(split);
     auto* rightLayout = new QVBoxLayout(right);
@@ -405,6 +460,7 @@ ScalingModesPage::ScalingModesPage(ws::settings::AppSettings* settings,
     connect(createButton, &QPushButton::clicked, this, &ScalingModesPage::createMode);
     connect(renameButton, &QPushButton::clicked, this, &ScalingModesPage::renameMode);
     connect(deleteButton, &QPushButton::clicked, this, &ScalingModesPage::deleteMode);
+    connect(restoreButton, &QPushButton::clicked, this, &ScalingModesPage::restoreBuiltinModes);
     connect(addButton, &QPushButton::clicked, this, &ScalingModesPage::addEffectFromMenu);
 
     reloadModes(0);
@@ -420,7 +476,14 @@ void ScalingModesPage::reloadModes(int keepRow)
     m_modes->blockSignals(true);
     m_modes->clear();
     for (const ws::settings::ScalingMode& mode : m_settings->scalingModes) {
-        m_modes->addItem(mode.name);
+        auto* item = new QListWidgetItem(m_modes);
+        // 名称/描述由 item widget 绘制：DisplayRole 留空，否则 Qt 会在行内再画一遍名称。
+        item->setData(Qt::AccessibleTextRole, mode.name);
+        item->setData(Qt::UserRole, mode.description);
+        int height = 0;
+        QWidget* host = makeModeItem(mode, m_modes, &height);
+        item->setSizeHint(QSize(0, height));
+        m_modes->setItemWidget(item, host);
     }
     m_modes->blockSignals(false);
     const int row = qBound(0, keepRow, qMax(0, m_modes->count() - 1));
@@ -597,7 +660,8 @@ void ScalingModesPage::removeEffect(int effectIndex)
 
 void ScalingModesPage::createMode()
 {
-    NewModeDialog dialog(ws::settings::scalingModeNames(*m_settings), this);
+    const QStringList sources = ws::settings::scalingModeNames(*m_settings);
+    ModeDialog dialog(text("modes.new"), QString(), QString(), &sources, this);
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
@@ -606,12 +670,13 @@ void ScalingModesPage::createMode()
         QMessageBox::warning(this, text("modes.new"), text("msg.needName"));
         return;
     }
-    if (ws::settings::scalingModeNames(*m_settings).contains(name)) {
+    if (sources.contains(name)) {
         QMessageBox::warning(this, text("modes.new"), text("msg.nameTaken"));
         return;
     }
     ws::settings::ScalingMode mode;
     mode.name = name;
+    mode.description = dialog.description();
     const int source = dialog.sourceIndex();
     if (source >= 0 && source < m_settings->scalingModes.size()) {
         mode.effects = m_settings->scalingModes.at(source).effects;
@@ -627,12 +692,13 @@ void ScalingModesPage::renameMode()
     if (index < 0 || index >= m_settings->scalingModes.size()) {
         return;
     }
-    bool ok = false;
-    const QString name = QInputDialog::getText(this, text("rename"), text("modes.name"),
-                                               QLineEdit::Normal,
-                                               m_settings->scalingModes.at(index).name, &ok)
-                             .trimmed();
-    if (!ok || name.isEmpty()) {
+    const ws::settings::ScalingMode& current = m_settings->scalingModes.at(index);
+    ModeDialog dialog(text("rename"), current.name, current.description, nullptr, this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+    const QString name = dialog.name();
+    if (name.isEmpty()) {
         return;
     }
     if (name != m_settings->scalingModes.at(index).name
@@ -642,6 +708,7 @@ void ScalingModesPage::renameMode()
     }
     const QString previous = m_settings->scalingModes.at(index).name;
     m_settings->scalingModes[index].name = name;
+    m_settings->scalingModes[index].description = dialog.description();
     for (ws::settings::Profile& profile : m_settings->profiles) {
         if (profile.scalingMode == previous) {
             profile.scalingMode = name;
@@ -685,6 +752,20 @@ void ScalingModesPage::deleteMode()
     }
     reloadModes(qMin(index, m_settings->scalingModes.size() - 1));
     emit settingsChanged();
+}
+
+void ScalingModesPage::restoreBuiltinModes()
+{
+    if (QMessageBox::question(this, text("modes.restoreBuiltin"), text("modes.restoreConfirm"))
+        != QMessageBox::Yes) {
+        return;
+    }
+    ws::settings::applyBuiltinScalingModes(m_settings);
+    reloadModes(0);
+    emit settingsChanged();
+    QMessageBox::information(
+        this, text("modes.restoreBuiltin"),
+        text("modes.restoreDone").arg(m_settings->scalingModes.size()));
 }
 
 } // namespace ws::ui

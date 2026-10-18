@@ -26,6 +26,8 @@ struct EffectEntry {
 //! 缩放模式：一组有序效果。
 struct ScalingMode {
     QString name;
+    //! 面向用户的适用场景说明（内置社区预设自带）；空 = 界面只显示名称。
+    QString description;
     QVector<EffectEntry> effects;
 };
 
@@ -59,9 +61,14 @@ struct Shortcuts {
     QString screenshot = QStringLiteral("Ctrl+Alt+S");
 };
 
+//! 内置预设版本：配置里的 presetVersion 低于此值即触发一次迁移（备份 + 替换 scalingModes）。
+constexpr int kPresetVersion = 2;
+
 //! config.json 的内存形态。
 struct AppSettings {
     int version = 1;
+    //! 内置缩放模式预设的版本（旧配置缺省 0，加载时迁移到 kPresetVersion）。
+    int presetVersion = kPresetVersion;
     QString language = QStringLiteral("zh-hans");
     QString theme = QStringLiteral("system"); //!< system | light | dark
     bool showTray = true;
@@ -93,11 +100,31 @@ QString settingsFilePath();
 //! 首次运行写入的默认配置。
 AppSettings defaultSettings();
 
+//! 内置缩放模式：第 0 条「默认」（Bilinear）+ 11 条社区预设（顺序与描述逐字照抄社区发布）。
+//! 效果名用本仓的 effects/ 路径（CuNNy2/*、Anime4K/*、Lanczos、Bicubic）。
+QVector<ScalingMode> builtinScalingModes();
+
+//! 用内置预设整表替换 scalingModes，并把 presetVersion 写成 kPresetVersion。
+//! 只动缩放模式，不动配置档等其它设置；写盘由调用方（saveSettings / settingsChanged）负责。
+void applyBuiltinScalingModes(AppSettings* settings);
+
 QJsonObject settingsToJson(const AppSettings& settings);
 bool settingsFromJson(const QJsonObject& root, AppSettings* out, QString* error);
 
+//! 加载时的预设迁移结果（供界面 / CLI 提示）。
+struct LoadReport {
+    //! 迁移时生成的备份文件（空 = 未发生迁移）。
+    QString backupPath;
+    //! 迁移后写入的模式名（空 = 未发生迁移）。
+    QStringList modeNames;
+    //! 迁移前的预设版本（0 = 旧配置没有 presetVersion 字段）。
+    int previousVersion = 0;
+};
+
 //! 读取配置：文件不存在时写入默认值；解析失败时 out = 默认值并给出 error。
-bool loadSettings(AppSettings* out, QString* error);
+//! presetVersion < kPresetVersion 时迁移：先备份 config.json -> config.json.bak-v1
+//! （同名已存在则加时间戳后缀），再用内置预设替换 scalingModes 并写回 presetVersion。
+bool loadSettings(AppSettings* out, QString* error, LoadReport* report = nullptr);
 
 //! 原子写入（QSaveFile：临时文件 + rename）。
 bool saveSettings(const AppSettings& settings, QString* error);
