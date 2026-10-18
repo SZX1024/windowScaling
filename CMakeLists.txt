@@ -75,19 +75,10 @@ set_target_properties(p0_scaling PROPERTIES
 )
 
 # ---- MagpieFX-GLSL 效果引擎（v0.4 M1）----
-add_library(magpiefx STATIC
-    src/core/magpiefx/effect_desc.h
-    src/core/magpiefx/expr.h
-    src/core/magpiefx/expr.cpp
-    src/core/magpiefx/parser.h
-    src/core/magpiefx/parser.cpp
-    src/core/magpiefx/compiler.h
-    src/core/magpiefx/compiler.cpp
-    src/core/magpiefx/effect_drawer.h
-    src/core/magpiefx/effect_drawer.cpp
-    src/core/magpiefx/pipeline.h
-    src/core/magpiefx/pipeline.cpp
-)
+file(GLOB MAGPIEFX_SOURCES CONFIGURE_DEPENDS src/core/magpiefx/*.cpp)
+file(GLOB MAGPIEFX_HEADERS CONFIGURE_DEPENDS src/core/magpiefx/*.h)
+
+add_library(magpiefx STATIC ${MAGPIEFX_SOURCES} ${MAGPIEFX_HEADERS})
 
 target_include_directories(magpiefx PUBLIC src/core/magpiefx)
 target_compile_definitions(magpiefx PUBLIC
@@ -111,49 +102,27 @@ add_test(NAME magpiefx COMMAND test_magpiefx)
 # ---- v0.4 M2：ws（XDamage 门控捕获 + magpiefx 效果链 + 热键宿主）----
 pkg_check_modules(XDAMAGE QUIET xdamage)
 
+# 源码用 GLOB 收集：新增文件无需改 CMake（CONFIGURE_DEPENDS 自动重配）。
+# 注意 src/core/magpiefx 由 magpiefx 静态库编译，此处不能重复收录。
+file(GLOB_RECURSE WS_SOURCES CONFIGURE_DEPENDS
+    src/core/capture/*.cpp
+    src/core/host/*.cpp
+    src/core/settings/*.cpp
+    src/ui/*.cpp)
+file(GLOB_RECURSE WS_HEADERS CONFIGURE_DEPENDS
+    src/core/capture/*.h
+    src/core/host/*.h
+    src/core/settings/*.h
+    src/ui/*.h)
+
 add_executable(ws
     src/ws/main.cpp
-    src/core/capture/x11_source.h
-    src/core/capture/x11_source.cpp
-    src/core/host/config.h
-    src/core/host/config.cpp
-    src/core/host/hotkeys.h
-    src/core/host/hotkeys.cpp
-    src/core/host/render_view.h
-    src/core/host/render_view.cpp
-    src/core/host/host_session.h
-    src/core/host/host_session.cpp
-    src/core/host/host_app.h
-    src/core/host/host_app.cpp
     src/p0/injector.h
     src/p0/injector.cpp
     src/capture.h
     src/capture.cpp
-    # v0.4 M5/M6：Magpie 风格配置模型 + Qt6 Widgets 界面
-    src/core/settings/settings.h
-    src/core/settings/settings.cpp
-    src/core/settings/profile_matcher.h
-    src/core/settings/profile_matcher.cpp
-    src/ui/ui_strings.h
-    src/ui/ui_strings.cpp
-    src/ui/theme.h
-    src/ui/theme.cpp
-    src/ui/widgets.h
-    src/ui/widgets.cpp
-    src/ui/effect_catalog.h
-    src/ui/effect_catalog.cpp
-    src/ui/pages.h
-    src/ui/home_page.cpp
-    src/ui/scaling_modes_page.cpp
-    src/ui/profile_page.cpp
-    src/ui/settings_page.cpp
-    src/ui/about_page.cpp
-    src/ui/scaling_controller.h
-    src/ui/scaling_controller.cpp
-    src/ui/main_window.h
-    src/ui/main_window.cpp
-    src/ui/ui_smoke.h
-    src/ui/ui_smoke.cpp
+    ${WS_SOURCES}
+    ${WS_HEADERS}
 )
 
 target_include_directories(ws PRIVATE
