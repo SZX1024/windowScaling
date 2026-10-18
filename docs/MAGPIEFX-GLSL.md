@@ -151,3 +151,73 @@ void Pass1(uint2 blockStart, uint3 threadId)
 
 所有校验失败都要给出 `文件:行号` + 具体原因（缺 VERSION、参数缺 MIN、OUTPUT 不在末通道、中间纹理缺 FORMAT、
 尺寸表达式引用了未定义的标识符、通道号不连续、BLOCK_SIZE 缺失……），并且**绝不静默降级**。
+
+
+---
+
+## 7. 实现补充与强制约定（v1.1，与 §1–§6 同等效力）
+
+以下条目由引擎实现过程中确定，**按本规格写效果时必须遵守**。
+
+### 7.1 向量类型别名（引擎注入，缺了任何按本规格写的效果都编译不过）
+```glsl
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define int2 ivec2
+#define int3 ivec3
+#define int4 ivec4
+#define uint2 uvec2
+#define uint3 uvec3
+#define uint4 uvec4
+```
+
+### 7.2 通道 body 的契约（重要）
+- 一次 body 调用**只负责一个像素**：`p = blockStart + threadId.xy`。
+- `BLOCK_SIZE` 是本通道的 tile 尺寸，`NUM_THREADS` 是每个 workgroup 的线程数；
+  引擎包装入口会按 stride 循环多次调用 body，把整个 tile 覆盖满：
+  ```glsl
+  for (uint oy = 0; oy < MP_BLOCK_HEIGHT; oy += MP_NUM_THREADS_Y)
+    for (uint ox = 0; ox < MP_BLOCK_WIDTH; ox += MP_NUM_THREADS_X)
+      PassN(tileOrigin + uvec2(ox, oy), gl_LocalInvocationID);
+  ```
+- 因此 `BLOCK_SIZE 16,16` + `NUM_THREADS 8,8` 的 body 里**只需处理一个像素**，不要去遍历 tile。
+- threads 不整除 block 时边界像素可能被重复写入（值相同，无害）。
+- body 必须自行做越界判断：`if (any(greaterThanEqual(p, GetOutputSize()))) return;`
+
+### 7.3 `uInputSize / uOutputSize / uScale` 是 **per-pass** 语义
+- `uInputSize` = 该通道 **第一个 IN 纹理** 的尺寸；`uOutputSize` = 该通道 **第一个 OUT 纹理** 的尺寸；
+  `uInputPt = 1/uInputSize`、`uOutputPt = 1/uOutputSize`、`uScale = uOutputSize/uInputSize`。
+- 结论：跨效果时尺寸会变，**不要在 `//!COMMON` 里缓存尺寸**，一律在 body 内调用 `GetInputSize()` 等函数。
+
+### 7.4 OUTPUT 的格式与尺寸
+- OUTPUT 未写 `//!FORMAT` 时默认 `R8G8B8A8_UNORM`；显式写 FORMAT 允许。
+- OUTPUT 写了 `//!WIDTH/HEIGHT` ⇒ `canScale = false`，配方层的 `scalingType/scale` 被忽略。
+
+### 7.5 中间纹理
+- `//!FORMAT` 必需；未写 `WIDTH/HEIGHT` 时取该效果的输出尺寸。
+- 中间纹理必须被某个通道写过，否则解析报错（多半是笔误）。
+- **同一通道的 IN 与 OUT 不能同名**（就地读写同一张纹理在 GL 下是未定义行为，解析期报错）。
+
+### 7.6 `//!SOURCE` 文件纹理
+- 写了 `WIDTH/HEIGHT` 就按该尺寸缩放图片，否则用图片自身尺寸；未写 FORMAT 视为 RGBA8；不可作为通道输出。
+
+### 7.7 `Rmp8x8`
+```glsl
+uvec2 Rmp8x8(uint id) { return uvec2(id & 7u, id >> 3u); }  // 8x8 块内线性 id -> 2D 偏移
+```
+
+### 7.8 PS 风格通道的包装
+- 强制 `local_size 16,16,1`；`pos = vec2(gl_GlobalInvocationID.xy)`（**像素坐标，不加 0.5**）；越界直接 `return`。
+- 返回值由引擎 `imageStore` 写入唯一 OUT；**v1 不支持 MRT**。
+- PS 通道可省略 `BLOCK_SIZE/NUM_THREADS`（引擎强制 16/16）。
+
+### 7.9 扫描与排序
+- `scanDirectory()` 只解析到第一个 PASS 之前（供 UI 秒开），因此列出的通道数**未经校验**；执行前必须走完整解析。
+- 名字 = 相对 root 的路径去扩展名；排序键 = `sortName`（空则用 name），大小写不敏感升序，同名再按 name。
+- 扫描多个 root 时**后传入的覆盖先前的**（默认顺序：内置 → 用户目录）。
+
+### 7.10 计时
+- 真实 GPU：每 pass 异步 `GL_TIME_ELAPSED`（双缓冲、非阻塞轮询）。
+- 检测到软件渲染器（llvmpipe/softpipe/swrast）时自动降级为逐通道 `glFinish` + 同步查询，并在输出里打印一行说明（Mesa 下连续 pass 的查询区间会整体错位，无法归属）。可用 `WSCALING_SYNC_TIMING=0/1` 强制。
+

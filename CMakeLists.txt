@@ -73,3 +73,38 @@ set_target_properties(p0_scaling PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
     OUTPUT_NAME "p0-scaling"
 )
+
+# ---- MagpieFX-GLSL 效果引擎（v0.4 M1）----
+add_library(magpiefx STATIC
+    src/core/magpiefx/effect_desc.h
+    src/core/magpiefx/expr.h
+    src/core/magpiefx/expr.cpp
+    src/core/magpiefx/parser.h
+    src/core/magpiefx/parser.cpp
+    src/core/magpiefx/compiler.h
+    src/core/magpiefx/compiler.cpp
+    src/core/magpiefx/effect_drawer.h
+    src/core/magpiefx/effect_drawer.cpp
+    src/core/magpiefx/pipeline.h
+    src/core/magpiefx/pipeline.cpp
+)
+
+target_include_directories(magpiefx PUBLIC src/core/magpiefx)
+target_compile_definitions(magpiefx PUBLIC
+    WSCALING_BUILTIN_EFFECTS_DIR="${CMAKE_SOURCE_DIR}/effects"
+    HAVE_GL=1
+)
+target_link_libraries(magpiefx PUBLIC Qt6::Core Qt6::Gui Qt6::OpenGL)
+
+add_executable(effects_probe src/tools/effects_probe.cpp)
+target_link_libraries(effects_probe PRIVATE magpiefx)
+set_target_properties(effects_probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
+    OUTPUT_NAME "effects-probe"
+)
+
+enable_testing()
+
+add_executable(test_magpiefx tests/test_magpiefx.cpp)
+target_link_libraries(test_magpiefx PRIVATE magpiefx)
+add_test(NAME magpiefx COMMAND test_magpiefx)

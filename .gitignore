@@ -35,8 +35,8 @@ test_runner
 test_scr
 test_qpainter
 test_orientation_and_dpi
-test_*.cpp
-test_*.o
+/test_*.cpp
+/test_*.o
 
 # Runtime generated screenshots
 Magpie_Screenshots/
