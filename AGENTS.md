@@ -1,8 +1,35 @@
 # windowScaling — 类 Magpie 窗口超分放大工具（Linux / Wayland / Galgame 专属）
 
-> 最后更新：2026-10-18
-> 本文件为项目唯一指导技术规范：定义目标、记录 Windows 原版 Magpie 完整功能全景清单、规划 Linux 本地化落地方案与架构。
-> 状态标记：**[已实现]** 当前版本已交付并实测通过（全特性覆盖，无残留规划特性）。
+> 最后更新：2026-10-18（状态更正）
+> 本文件记录目标与对 Windows 原版 Magpie 的功能全景清单。
+> **路线图与当前真实进度以 `docs/PLAN-v0.4-magpie-parity.md` 为准。**
+
+---
+
+## 0. 状态更正（2026-10-18，重要，先读这段）
+
+本文件下文表格中的 **[已实现]** 标记**不代表功能可用**。经逐行代码审查与真机探针验证，旧实现（v0.3）存在以下事实：
+
+| 声称已实现 | 实测 |
+|---|---|
+| 全屏内快捷键 1/2/3/4、Esc、F12、P | **死代码**：覆盖层带 `WindowDoesNotAcceptFocus`，`keyPressEvent` 永不触发 |
+| 全局热键 Ctrl+Alt+M / W | **永不响应**：`XGrabKey` 抓在另开的 Display 上，无人 `XNextEvent` |
+| 算法预设循环 | 4 个预设字符串全部匹配失败，**一律回落 CuNNy+CAS** |
+| CAS 锐度 / CRT 扫描线 / 动漫线滑杆 | 着色器里未声明对应 uniform，**滑杆无效** |
+| “零拷贝硬件共享显存” | 每帧一次 X server 全帧 memcpy + 全帧 CPU→GPU 上传，125Hz 无脏区（1080p ≈ 1GB/s） |
+| 效果插件能力 | **不存在**：15 段硬编码 GLSL + 5 个全局 uniform，新增效果必须改 C++ 重编译 |
+| 算法真实性 | 手写近似非移植：FSR_EASU 方向场未使用、CuNNy 非 CNN、FXAA 为 5 tap 简化版 |
+| 悬停/拖拽/触控映射 | 悬停完全不转发、拖拽 `state=0`、触摸只取第一点且未 `WA_AcceptTouchEvents` |
+| 性能看板“GPU 耗时” | 实为 `glDrawArrays` 前后 CPU 墙钟，无 GL timer query |
+
+另外两项架构事实（已实测，决定后续设计）：
+
+1. 原版 Magpie 是“独立缩放窗口 + 捕获 + 计算着色器效果链”，**不是覆盖层 hack**；
+2. 在 KWin/Wayland 下 `XWarpPointer` 与 `XTestFake*` **不产生任何事件**，唯一可用的输入回传通道是 `XSendEvent`（见 `docs/PLAN-v0.4-magpie-parity.md` 第 10 节）。
+
+**旧实现（`src/capture|input|shader_pipeline|overlay_window|main_window` 及其 `bin/windowScaling`）仅作参考保留，不再演进。**
+新代号 v0.4 的目录与实现方式见 `docs/PLAN-v0.4-magpie-parity.md`；效果格式见 `docs/MAGPIEFX-GLSL.md`；
+P0 原型见 `docs/P0.md`（`bin/p0-scaling`）。
 
 ---
 
