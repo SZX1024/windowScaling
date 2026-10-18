@@ -731,15 +731,28 @@ private:
             error(m_passStartLine, QStringLiteral("通道 %1 是 PS 风格，不支持 MULTI-OUT").arg(pass.index));
         }
 
+        // 入口函数必须叫 Pass<index>：正文里可能先出现辅助函数（如 FSR 的 FsrEasuTapF），
+        // 早期实现取"正文里第一个 void/MF4 函数"会误认。返回值类型同时接受 HLSL 别名与 GLSL 写法。
         static const QRegularExpression entryPattern(
-            QStringLiteral("\\b(void|MF4)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*\\("));
-        const QRegularExpressionMatch entryMatch = entryPattern.match(pass.body);
-        if (!entryMatch.hasMatch()) {
+            QStringLiteral("\\b(void|MF4|vec4|float4)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*\\("));
+        const QString wantName = QStringLiteral("Pass%1").arg(pass.index);
+        QString entryName;
+        auto matches = entryPattern.globalMatch(pass.body);
+        while (matches.hasNext()) {
+            const QRegularExpressionMatch m = matches.next();
+            if (m.captured(2).compare(wantName, Qt::CaseInsensitive) == 0) {
+                entryName = m.captured(2);
+                break;
+            }
+        }
+        if (entryName.isEmpty()) {
             error(pass.bodyLine > 0 ? pass.bodyLine : m_passStartLine,
-                  QStringLiteral("通道 %1 找不到入口函数（CS: void Pass1(uint2 blockStart, uint3 threadId)，PS: MF4 Pass1(float2 pos)）")
-                      .arg(pass.index));
+                  QStringLiteral("通道 %1 找不到入口函数 %2（CS: void %2(uint2 blockStart, uint3 threadId)，"
+                                 "PS: MF4/vec4 %2(float2 pos)）")
+                      .arg(pass.index)
+                      .arg(wantName));
         } else {
-            pass.entryName = entryMatch.captured(2);
+            pass.entryName = entryName;
         }
 
         if (pass.style == QLatin1String("PS")) {

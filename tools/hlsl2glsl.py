@@ -66,6 +66,8 @@ EFFECTS = [
     "CuNNy2/CuNNy-4x24-NVL",
     "CuNNy2/CuNNy-4x32-NVL",
     "CuNNy2/CuNNy-8x32-NVL",
+    # Lanczos 手工维护：原版用 float3x3(...) 矩阵构造器，转换器不支持该形式，
+    # 见 effects/Lanczos.glsl（已改写为显式分量加权）。
     "FSR/FSR_EASU",
     "FSR/FSR_RCAS",
 ]
