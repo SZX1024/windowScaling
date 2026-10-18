@@ -300,9 +300,9 @@ void testHeaderOnly()
 
 void testBuiltinEffects(QOpenGLFunctions_4_3_Core* gl)
 {
-    section("4 个内置效果解析 + 编译");
+    section("内置效果全量解析 + 抽样编译");
     const QVector<EffectEntry> catalog = scanDefaultDirectories();
-    CHECK(catalog.size() == 4);
+    CHECK(catalog.size() >= 4);
 
     QStringList names;
     for (const EffectEntry& entry : catalog) {
@@ -323,11 +323,26 @@ void testBuiltinEffects(QOpenGLFunctions_4_3_Core* gl)
         CHECK(loaded);
         CHECK(result.ok);
         CHECK(!desc.passes.isEmpty());
-        CHECK(desc.canScale);
+        // canScale 与"OUTPUT 是否声明了固定尺寸"必须一致（移植的 Anime4K/CuNNy 是固定 2x）
+        bool outputHasFixedSize = false;
+        for (const EffectTexture& texture : desc.textures) {
+            if (texture.isOutput && texture.hasSize) {
+                outputHasFixedSize = true;
+            }
+        }
+        CHECK(desc.canScale == !outputHasFixedSize);
         CHECK(desc.passes.last().out == QStringList{QStringLiteral("OUTPUT")});
         CHECK(entry.passCount == desc.passes.size());
 
-        if (!gl || !result.ok) {
+        // 全部解析，但编译只抽样（CuNNy-8x32 单个 shader 上百万字符，全量编译会让 CTest 超时）
+        static const QStringList compileWhitelist = {
+            QStringLiteral("Bilinear"),       QStringLiteral("Bicubic"),
+            QStringLiteral("CAS/CAS"),        QStringLiteral("Deband"),
+            QStringLiteral("Lanczos"),        QStringLiteral("FSR/FSR_EASU"),
+            QStringLiteral("FSR/FSR_RCAS"),   QStringLiteral("Anime4K/Anime4K_Upscale_S"),
+            QStringLiteral("CuNNy2/CuNNy-4x12-NVL"),
+        };
+        if (!gl || !result.ok || !compileWhitelist.contains(entry.name)) {
             continue;
         }
         const CompiledEffect compiled = compileEffect(gl, desc, false);
