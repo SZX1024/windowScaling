@@ -29,7 +29,8 @@
 
 **当前已知缺陷台账见 `docs/KNOWN-ISSUES.md`（用户 2026-10-18 实测结论：可用但不稳定）。**
 
-**旧实现（`src/capture|input|shader_pipeline|overlay_window|main_window` 及其 `bin/windowScaling`）仅作参考保留，不再演进。**
+**旧实现（v0.3：`main`、`input`、`shader_pipeline`、`overlay_window`、`main_window`、`profile_manager`）已移入 `legacy/v03/`，不再参与构建。**
+v0.4 主程序是 `bin/ws`（`src/ws/main.cpp` + `src/core/*` + `src/ui/*`）；`src/capture.*` 仍被 `ws`/`p0-scaling` 复用。
 新代号 v0.4 的目录与实现方式见 `docs/PLAN-v0.4-magpie-parity.md`；效果格式见 `docs/MAGPIEFX-GLSL.md`；
 P0 原型见 `docs/P0.md`（`bin/p0-scaling`）。
 

@@ -10,39 +10,7 @@ find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(X11 REQUIRED x11 xcomposite xext xtst gl)
 
-add_executable(windowScaling
-    src/main.cpp
-    src/capture.h
-    src/capture.cpp
-    src/input.h
-    src/input.cpp
-    src/profile_manager.h
-    src/profile_manager.cpp
-    src/shader_pipeline.h
-    src/shader_pipeline.cpp
-    src/overlay_window.h
-    src/overlay_window.cpp
-    src/main_window.h
-    src/main_window.cpp
-)
-
-target_include_directories(windowScaling PRIVATE
-    src
-    ${X11_INCLUDE_DIRS}
-)
-
-target_link_libraries(windowScaling PRIVATE
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Widgets
-    Qt6::OpenGL
-    Qt6::DBus
-    ${X11_LIBRARIES}
-)
-
-set_target_properties(windowScaling PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
-)
+# v0.3 旧实现已移入 legacy/v03/，不再参与构建（保留供查阅；新实现见 ws 目标）。
 
 add_executable(p0_scaling
     src/p0/main.cpp
