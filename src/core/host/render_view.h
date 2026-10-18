@@ -84,6 +84,18 @@ public:
     //! 画面落点（内容区/黑边以外的部分不参与注入，坐标会被 clamp 到边缘）。
     QRect contentRect() const { return m_dest; }
 
+    //! 真实输入层：自绘光标（真实指针被 EIS 搬到游戏窗内，系统光标按需隐藏）。
+    //! local 是控件内坐标；visible=false 时完全不画。
+    void setVirtualCursor(const QPointF& local, bool visible);
+    bool virtualCursorVisible() const { return m_cursorVisible; }
+    //! 工具栏矩形（控件内坐标）：portal 模式下用它当作 overlay 的输入区域。
+    QRect toolbarGeometry() const { return toolbarRect(); }
+    //! HUD 里显示的输入后端（"portal(EIS 绝对指针)" / "synthetic(XSendEvent 合成事件)"）。
+    void setInputBackendName(const QString& name);
+    //! portal 模式下 overlay 收不到 Qt 鼠标事件（输入区域已置空），
+    //! 因此把虚拟光标喂进工具栏的 AutoHide 判定，工具栏才会随光标靠近顶部而弹出。
+    void setVirtualPointer(const QPointF& local, bool inside);
+
     //! GAP-008：从最终渲染纹理读回一帧（glGetTexImage，非窗口 grab）；
     //! 纹理不可用时退回 grabFramebuffer()。要求 widget 已 show()。
     QImage takeOutputFrame();
@@ -167,6 +179,8 @@ private:
     void computeDest();
     void paintHud(QPainter& painter);
     void paintToolbar(QPainter& painter);
+    //! 箭头光标（QPainter 直接画，不引入新依赖）。
+    void paintCursor(QPainter& painter);
     QRect toolbarRect() const;
     ToolbarAction toolbarActionAt(const QPoint& pos) const;
     void updateToolbarVisibility(qint64 nowNsecs);
@@ -246,6 +260,11 @@ private:
     bool m_pointerInside = false;
     bool m_toolbarPressConsumed = false;
     qint64 m_toolbarHideAtNs = -1;
+
+    QPointF m_cursorPos;
+    bool m_cursorVisible = false;
+    bool m_cursorDirty = false;
+    QString m_inputBackend;
 
     QMargins m_crop;
     bool m_windowed = false;

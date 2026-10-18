@@ -459,6 +459,10 @@ int runScaling(const Options& options, const Config& config)
     setup.windowedScale = ws::windowedScaleFromProfile(profile);
     setup.targetTitle = probeTitle;
     setup.cropMargins = ws::cropMarginsFromProfile(profile);
+    // 真实输入层：--input 优先，否则用配置里的 inputBackend；token 用于争取免弹窗。
+    setup.inputBackend = options.input.trimmed().isEmpty() ? appSettings.inputBackend
+                                                           : options.input.trimmed();
+    setup.portalRestoreToken = appSettings.portalRestoreToken;
 
     HostSession session;
     QString error;
@@ -513,6 +517,34 @@ int runScaling(const Options& options, const Config& config)
                                                            : appSettings.screenshotDirectory)
                     .toUtf8()
                     .constData());
+    // portal 拿到 restore_token 时立刻存盘（外科手术式只改这一个字段）。
+    QObject::connect(&session, &HostSession::portalRestoreTokenAcquired, &session,
+                     [](const QString& token) {
+                         QString tokenError;
+                         if (!ws::settings::storePortalRestoreToken(token, &tokenError)) {
+                             std::fprintf(stderr, "ws: restore_token 存盘失败：%s\n",
+                                          tokenError.toUtf8().constData());
+                         }
+                     });
+    QObject::connect(&session, &HostSession::inputBackendChanged, &session,
+                     [](const QString& name) {
+                         std::fprintf(stderr, "[input] 当前后端=%s\n", name.toUtf8().constData());
+                     });
+
+    // portal 拿到 restore_token 时立刻存盘（外科手术式只改这一个字段）。
+    QObject::connect(&session, &HostSession::portalRestoreTokenAcquired, &session,
+                     [](const QString& token) {
+                         QString tokenError;
+                         if (!ws::settings::storePortalRestoreToken(token, &tokenError)) {
+                             std::fprintf(stderr, "ws: restore_token 存盘失败：%s\n",
+                                          tokenError.toUtf8().constData());
+                         }
+                     });
+    QObject::connect(&session, &HostSession::inputBackendChanged, &session,
+                     [](const QString& name) {
+                         std::fprintf(stderr, "[input] 当前后端=%s\n", name.toUtf8().constData());
+                     });
+
     const int shortcutTotal = int(session.shortcutReport().size());
     std::printf("hotkey: 注册成功 %d/%d，失败 %d（详见上面的 [hotkey] 行）\n",
                 shortcutTotal - session.shortcutFailures(), shortcutTotal,
@@ -692,6 +724,9 @@ int runSelftest(const Options& options, const Config& config)
     setup.targetRect = targetRect;
     setup.overlayGeometry = QRect(360, 200, 960, 640);
     setup.title = QStringLiteral("ws-selftest-overlay");
+    // 回归自检不碰真实输入层：portal 会弹系统授权框，自动化场景必须保持旧路径。
+    setup.inputBackend = options.input.trimmed().isEmpty() ? QStringLiteral("synthetic")
+                                                           : options.input.trimmed();
     setup.chain = config.chain;
     setup.chainName = QStringLiteral("默认");
     setup.modes = buildModeList(config);
@@ -1108,6 +1143,8 @@ int runP1Selftest(const Options& options, const Config& config)
     setup.targetRect = targetRect;
     setup.overlayGeometry = QGuiApplication::primaryScreen()->geometry();
     setup.title = QStringLiteral("ws-p1-selftest");
+    setup.inputBackend = options.input.trimmed().isEmpty() ? QStringLiteral("synthetic")
+                                                           : options.input.trimmed();
     setup.chain = config.chain;
     setup.chainName = QStringLiteral("默认");
     setup.modes = buildModeList(config);

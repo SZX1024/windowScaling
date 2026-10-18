@@ -263,6 +263,8 @@ QJsonObject settingsToJson(const AppSettings& settings)
     root.insert(QStringLiteral("allowScaleMaximized"), settings.allowScaleMaximized);
     root.insert(QStringLiteral("inlineEffectParams"), settings.inlineEffectParams);
     root.insert(QStringLiteral("touchEnabled"), settings.touchEnabled);
+    root.insert(QStringLiteral("inputBackend"), settings.inputBackend);
+    root.insert(QStringLiteral("portalRestoreToken"), settings.portalRestoreToken);
     root.insert(QStringLiteral("screenshotDirectory"), settings.screenshotDirectory);
     root.insert(QStringLiteral("screenshotTemplate"), settings.screenshotTemplate);
     root.insert(QStringLiteral("chain"), effectsToJson(settings.chain));
@@ -318,6 +320,14 @@ bool settingsFromJson(const QJsonObject& root, AppSettings* out, QString* error)
         root.value(QStringLiteral("allowScaleMaximized")).toBool(false);
     settings.inlineEffectParams = root.value(QStringLiteral("inlineEffectParams")).toBool(false);
     settings.touchEnabled = root.value(QStringLiteral("touchEnabled")).toBool(false);
+    {
+        QString backend = root.value(QStringLiteral("inputBackend")).toString().trimmed().toLower();
+        if (backend != QLatin1String("portal") && backend != QLatin1String("synthetic")) {
+            backend = QStringLiteral("auto");
+        }
+        settings.inputBackend = backend;
+    }
+    settings.portalRestoreToken = root.value(QStringLiteral("portalRestoreToken")).toString();
     readText("screenshotDirectory", &settings.screenshotDirectory);
     readText("screenshotTemplate", &settings.screenshotTemplate);
 
@@ -450,6 +460,56 @@ bool saveSettings(const AppSettings& settings, QString* error)
     if (!file.commit()) {
         if (error) {
             *error = QStringLiteral("写入 %1 失败：%2").arg(path, file.errorString());
+        }
+        return false;
+    }
+    return true;
+}
+
+bool storePortalRestoreToken(const QString& token, QString* error)
+{
+    if (token.isEmpty()) {
+        return true;
+    }
+    const QString path = settingsFilePath();
+    QJsonObject root;
+    QFile file(path);
+    if (file.exists() && file.open(QIODevice::ReadOnly)) {
+        const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+        if (document.isObject()) {
+            root = document.object();
+        }
+        file.close();
+    }
+    if (!root.contains(QStringLiteral("version")) && !root.isEmpty()) {
+        // 不是本模块的 schema（例如 legacy 配置）：不覆盖，改用旁路文件保存 token。
+        const QString sidePath =
+            QDir(configDirectory()).absoluteFilePath(QStringLiteral("portal-token.json"));
+        QJsonObject side;
+        side.insert(QStringLiteral("portalRestoreToken"), token);
+        QSaveFile sideFile(sidePath);
+        if (!sideFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            if (error) {
+                *error = QStringLiteral("无法写入 %1").arg(sidePath);
+            }
+            return false;
+        }
+        sideFile.write(QJsonDocument(side).toJson(QJsonDocument::Indented));
+        return sideFile.commit();
+    }
+    root.insert(QStringLiteral("portalRestoreToken"), token);
+    QSaveFile out(path);
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())
+        || !out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (error) {
+            *error = QStringLiteral("无法写入 %1").arg(path);
+        }
+        return false;
+    }
+    out.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    if (!out.commit()) {
+        if (error) {
+            *error = QStringLiteral("写入 %1 失败：%2").arg(path, out.errorString());
         }
         return false;
     }

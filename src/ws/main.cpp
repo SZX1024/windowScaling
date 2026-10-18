@@ -35,6 +35,9 @@ void usage()
         "  --scale                直接放大（配合 --window，缺省全屏）\n"
         "  --windowed             以窗口化模式放大（GAP-002；普通带边框可缩放窗口）\n"
         "  --p1-selftest          GAP-002/003 自动化验收（窗口化几何 + 裁剪抓帧/映射）\n"
+        "  --input=auto|portal|synthetic  输入后端（缺省 auto：portal EIS 优先，失败回退合成事件）\n"
+        "  --input-selftest       虚拟光标累积/热区/坐标映射/auto 回退（离线）\n"
+        "  --eis-selftest         portal ConnectToEIS 端到端探测（会弹系统授权框，需点【允许】）\n"
         "  --ui-smoke <目录>      把 5 个页面 grab() 存成 PNG 后退出（验收用）\n"
         "  --window <id|标题片段>   指定目标窗（缺省自动挑活动/面积最大的可用窗口）\n"
         "  --chain \"A,B\"          覆盖默认效果链（如 \"Bilinear,CAS/CAS\"）\n"
@@ -129,6 +132,30 @@ int main(int argc, char** argv)
         }
         if (arg == QLatin1String("--p1-selftest")) {
             options.p1Selftest = true;
+            continue;
+        }
+        if (arg == QLatin1String("--eis-selftest")) {
+            options.eisSelftest = true;
+            cliExplicit = true;
+            continue;
+        }
+        if (arg == QLatin1String("--input-selftest")) {
+            options.inputSelftest = true;
+            continue;
+        }
+        if (arg.startsWith(QLatin1String("--input="))) {
+            options.input = arg.mid(int(std::strlen("--input=")));
+            cliExplicit = true;
+            continue;
+        }
+        if (arg == QLatin1String("--input")) {
+            QString value;
+            if (!next(&value)) {
+                std::fprintf(stderr, "ws: --input 需要参数（auto|portal|synthetic）\n");
+                return 2;
+            }
+            options.input = value;
+            cliExplicit = true;
             continue;
         }
         if (arg == QLatin1String("--tray")) {
@@ -270,6 +297,12 @@ int main(int argc, char** argv)
     }
     if (options.p1Selftest) {
         return ws::runP1Selftest(options, config);
+    }
+    if (options.inputSelftest) {
+        return ws::runInputSelftest(options);
+    }
+    if (options.eisSelftest) {
+        return ws::runEisSelftest();
     }
     if (cliExplicit || scaleNow) {
         return ws::runScaling(options, config);

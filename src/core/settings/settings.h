@@ -73,6 +73,11 @@ struct AppSettings {
     bool inlineEffectParams = false;
     //! GAP-007：触控屏单点映射（缺省关闭）。
     bool touchEnabled = false;
+    //! 输入后端（真实事件层）：synthetic（缺省）| portal | auto（portal 优先、失败回退）。
+    //! 默认 synthetic：portal 会弹系统授权框，必须由用户显式开启（--input=portal 或本字段）。
+    QString inputBackend = QStringLiteral("synthetic");
+    //! portal RemoteDesktop 的 restore_token（persist_mode=2 返回）；带上可争取免弹窗。
+    QString portalRestoreToken;
     //! GAP-008：截图目录与文件名模板（空 = Screenshot 的缺省值）。
     QString screenshotDirectory;
     QString screenshotTemplate;
@@ -96,6 +101,10 @@ bool loadSettings(AppSettings* out, QString* error);
 
 //! 原子写入（QSaveFile：临时文件 + rename）。
 bool saveSettings(const AppSettings& settings, QString* error);
+
+//! 只更新 portalRestoreToken 一个字段（外科手术式改写：保留文件里其它内容，
+//! 避免为了一个 token 把 legacy 配置覆盖成新 schema）。
+bool storePortalRestoreToken(const QString& token, QString* error);
 
 //! 命中的配置档；未命中回落 profiles[0]（空列表时返回内置默认档）。
 //! 规则：非默认档按顺序匹配（WM_CLASS 与进程名**两者都命中**）；两条规则都为空视为通配默认档，不参与匹配。

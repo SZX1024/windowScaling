@@ -3,6 +3,7 @@
 #include "config.h"
 #include "effect_desc.h"
 #include "pipeline.h"
+#include "portal_input.h"
 #include "settings.h"
 #include "toolbar_state.h"
 
@@ -20,6 +21,9 @@ class Injector;
 class Hotkeys;
 class RenderView;
 class RenderGLWidget;
+class PointerTracker;
+class OverlayShape;
+class QTimer;
 
 namespace ws {
 class Shortcuts;
@@ -58,6 +62,10 @@ public:
         QString targetTitle;
         //! GAP-003：捕获裁剪（左/上/右/下 px，源窗口客户区坐标）。
         QMargins cropMargins;
+        //! 真实输入层后端：synthetic（缺省）| portal | auto。默认合成事件，避免正常启动弹授权框。
+        QString inputBackend = QStringLiteral("synthetic");
+        //! 上次保存的 portal restore_token（带上以争取免弹窗）。
+        QString portalRestoreToken;
     };
 
     //! GAP-002：全屏（无边框覆盖）与窗口化（普通带边框可缩放窗口）两种呈现模式。
@@ -97,6 +105,14 @@ public:
     QString currentChainName() const { return m_chainName; }
     QString currentModeName() const { return m_modeName; }
     bool touchEnabled() const { return m_touchEnabled; }
+    //! 真实输入层：命中 portal(EIS 绝对指针) 时为 true；回退 synthetic 时为 false。
+    bool portalInputActive() const { return m_backend == ws::input::Backend::Portal; }
+    //! 当前后端的可读名（HUD/stderr/状态栏用）。
+    QString inputBackendName() const { return m_inputBackendName; }
+    //! 已应用到 EIS 的「逻辑 -> 物理」缩放（本机 1.25；标定失败时为 1.0）。
+    double eisLogicalScale() const { return m_eisScale; }
+    //! 自绘光标累计搬移次数（诊断：0 说明虚拟光标没被驱动）。
+    int virtualCursorUpdates() const { return m_virtualMoves; }
     //! 上次 applyShortcuts() 的失败项数（0 = 四个热键全部注册成功）。
     int shortcutFailures() const { return m_shortcutFailures; }
     //! 已注册热键的可读清单（"scaleFullscreen=Ctrl+Alt+M [ok]"）。
@@ -131,6 +147,10 @@ signals:
     void toolbarStateChanged(const QString& state);
     //! GAP-002：呈现模式变化（工具栏按钮 / 热键 / --windowed）。
     void displayModeChanged(bool windowed);
+    //! 输入后端确定下来（或回退）后发出一次，供状态栏/HUD 显示。
+    void inputBackendChanged(const QString& name);
+    //! portal 返回了新的 restore_token：调用方负责存盘（settings::storePortalRestoreToken）。
+    void portalRestoreTokenAcquired(const QString& token);
 
 private slots:
     void checkTarget();
@@ -142,6 +162,17 @@ private:
     //! 源画面尺寸（含裁剪）；还没有帧时用目标窗口矩形 - 裁剪估算。
     QSize contentSourceSize() const;
     void stopFromShortcut(const QString& what);
+
+    // ---- 真实输入层（portal EIS + XI2 原始位移 + 自绘光标）----
+    //! 按 Setup::inputBackend 建立输入层：portal 异步启动，失败自动回退 synthetic。
+    void startInputLayer();
+    void onPortalStarted();
+    void onPortalFailed(const QString& reason);
+    //! 120Hz：把 raw delta 累积成虚拟坐标 -> overlay 输入区域 -> EIS 目标点 -> 自绘光标。
+    void updateVirtualCursor();
+    void stopInputLayer();
+    //! overlay 客户区在屏幕上的物理像素矩形（窗口化时原点会变）。
+    QRect overlayScreenRect() const;
     void writeActiveState();
     void clearActiveState();
 
@@ -184,4 +215,20 @@ private:
     bool m_stateWritten = false;
     int m_grabError = 0;
     int m_hotkeyError = 0;
+
+    // ---- 真实输入层 ----
+    std::unique_ptr<PortalInput> m_portal;
+    std::unique_ptr<PointerTracker> m_tracker;
+    std::unique_ptr<OverlayShape> m_shape;
+    QObject* m_trackerNotifier = nullptr;
+    QTimer* m_inputTimer = nullptr;
+    ws::input::Backend m_backend = ws::input::Backend::Synthetic;
+    QString m_inputBackendName;
+    QString m_inputPreference = QStringLiteral("auto");
+    QString m_portalRestoreToken;
+    QRect m_gameRect;
+    double m_eisScale = 1.0;
+    double m_renderDpr = 1.0;
+    bool m_portalPending = false;
+    int m_virtualMoves = 0;
 };

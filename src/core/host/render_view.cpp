@@ -1,5 +1,6 @@
 #include "render_view.h"
 
+#include "input_mapping.h"
 #include "pipeline.h"
 
 #include <QCoreApplication>
@@ -7,7 +8,9 @@
 #include <QEvent>
 #include <QFile>
 #include <QFontMetrics>
+#include <QLineF>
 #include <QMouseEvent>
+#include <QPolygonF>
 #include <QTouchEvent>
 #include <QOpenGLBuffer>
 #include <QOpenGLFunctions_4_3_Core>
@@ -596,17 +599,64 @@ void RenderGLWidget::computeDest()
 
 QPoint RenderGLWidget::mapToGame(const QPoint& local) const
 {
-    if (m_dest.isEmpty() || m_src.isEmpty()) {
-        return QPoint(0, 0);
+    // 实现在 input_mapping.h（纯函数，可离线单测 --input-selftest）：
+    // GAP-003 的裁剪偏移也在这里，gameLocal = 裁剪偏移 + 归一化 x 裁剪后尺寸；
+    // 黑边区 clamp 到画面边缘，与全屏模式行为一致。
+    return ws::input::gameLocalFromLocal(m_dest, m_src, m_crop, local);
+}
+
+void RenderGLWidget::setVirtualCursor(const QPointF& local, bool visible)
+{
+    const bool moved = !m_cursorVisible || QLineF(m_cursorPos, local).length() > 0.5;
+    if (moved || visible != m_cursorVisible) {
+        m_cursorPos = local;
+        m_cursorVisible = visible;
+        m_cursorDirty = true;
+        update();
     }
-    const double u = qBound(0.0, double(local.x() - m_dest.x()) / m_dest.width(), 1.0);
-    const double v = qBound(0.0, double(local.y() - m_dest.y()) / m_dest.height(), 1.0);
-    const int gx = qBound(0, int(u * (m_src.width() - 1) + 0.5), m_src.width() - 1);
-    const int gy = qBound(0, int(v * (m_src.height() - 1) + 0.5), m_src.height() - 1);
-    // GAP-003：m_src 是裁剪后的帧尺寸，而注入坐标空间是源窗口客户区（Injector 会再加
-    // 窗口原点），所以 gameLocal = 裁剪偏移 + 归一化 x 裁剪后尺寸。黑边区已由上面两行
-    // clamp 到画面边缘，与全屏模式行为一致。
-    return QPoint(m_crop.left() + gx, m_crop.top() + gy);
+}
+
+void RenderGLWidget::setVirtualPointer(const QPointF& local, bool inside)
+{
+    m_pointerPos = local.toPoint();
+    m_pointerInside = inside;
+    const bool before = m_toolbarVisible;
+    updateToolbarVisibility(m_presentClock.nsecsElapsed());
+    if (before != m_toolbarVisible) {
+        m_cursorDirty = true;
+        update();
+    }
+}
+
+void RenderGLWidget::setInputBackendName(const QString& name)
+{
+    if (m_inputBackend != name) {
+        m_inputBackend = name;
+        m_forceRepaint = true;
+    }
+}
+
+void RenderGLWidget::paintCursor(QPainter& painter)
+{
+    if (!m_cursorVisible) {
+        return;
+    }
+    // 经典箭头（约 12x19 逻辑像素），白填充 + 深色描边：在任何画面上都看得清。
+    static const double kArrow[7][2] = {
+        {0.0, 0.0},  {0.0, 17.0}, {4.0, 13.0}, {7.0, 19.0},
+        {9.5, 18.0}, {6.5, 12.0}, {11.0, 12.0},
+    };
+    QPolygonF polygon;
+    for (const auto& point : kArrow) {
+        polygon << QPointF(point[0], point[1]);
+    }
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.translate(m_cursorPos);
+    painter.setPen(QPen(QColor(18, 18, 22, 235), 1.2));
+    painter.setBrush(QColor(250, 250, 250, 235));
+    painter.drawPolygon(polygon);
+    painter.restore();
 }
 
 void RenderGLWidget::presentQuad(unsigned int texture, const QRect& dest, int surfaceWidth,
@@ -790,6 +840,8 @@ void RenderGLWidget::paintHud(QPainter& painter)
     lines << QStringLiteral("chain: %1   mode: %2")
                  .arg(m_chainName.isEmpty() ? QStringLiteral("(空)") : m_chainName,
                       m_modeName.isEmpty() ? QStringLiteral("-") : m_modeName);
+    lines << QStringLiteral("input: %1")
+                 .arg(m_inputBackend.isEmpty() ? QStringLiteral("(未设置)") : m_inputBackend);
 
     QStringList passLines;
     if (m_pipeline) {
@@ -1399,9 +1451,11 @@ void RenderGLWidget::paintGL()
     updateToolbarVisibility(now);
 
     const bool hudDue = m_hud && (now - m_lastHudNs >= 250LL * 1000 * 1000);
+    const bool cursorDue = m_cursorVisible && m_cursorDirty;
     if (!m_forceRepaint && !m_frameDirty) {
         // 静止：不重跑效果链，也不上屏（DEBT-002）；HUD 文本允许 4Hz 重绘。
-        if (!hudDue || m_lastTexture == 0 || m_dest.isEmpty()) {
+        // 光标移动只重画「最后一帧 + 覆盖层」，同样不触发效果链。
+        if ((!hudDue && !cursorDue) || m_lastTexture == 0 || m_dest.isEmpty()) {
             ++m_idlePaints;
             reportStats(now);
             return;
@@ -1410,16 +1464,22 @@ void RenderGLWidget::paintGL()
         present(m_lastTexture);
         ++m_presents;
         ++m_hudPresents;
-        if (m_hud) {
+        if (m_hud || m_toolbarVisible || m_cursorVisible) {
             QPainter painter(this);
             painter.setRenderHint(QPainter::Antialiasing, true);
-            paintHud(painter);
+            if (m_hud) {
+                paintHud(painter);
+            }
             if (m_toolbarVisible) {
                 paintToolbar(painter);
             }
+            paintCursor(painter);
             painter.end();
         }
-        m_lastHudNs = now;
+        if (hudDue) {
+            m_lastHudNs = now;
+        }
+        m_cursorDirty = false;
         reportStats(now);
         return;
     }
@@ -1480,7 +1540,7 @@ void RenderGLWidget::paintGL()
     m_lastHudNs = now;
     updateFps();
 
-    if (m_hud || m_toolbarVisible) {
+    if (m_hud || m_toolbarVisible || m_cursorVisible) {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
         if (m_hud) {
@@ -1489,8 +1549,10 @@ void RenderGLWidget::paintGL()
         if (m_toolbarVisible) {
             paintToolbar(painter);
         }
+        paintCursor(painter);
         painter.end();
     }
+    m_cursorDirty = false;
 
     reportStats(now);
 

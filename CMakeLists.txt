@@ -8,7 +8,8 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets DBus)
 find_package(PkgConfig REQUIRED)
 
-pkg_check_modules(X11 REQUIRED x11 xcomposite xext xtst gl)
+# xi：XInput2 原始位移（XI_RawMotion）驱动虚拟光标（真实输入层）。
+pkg_check_modules(X11 REQUIRED x11 xcomposite xext xtst gl xi)
 
 # v0.3 旧实现已移入 legacy/v03/，不再参与构建（保留供查阅；新实现见 ws 目标）。
 
@@ -108,6 +109,7 @@ target_compile_definitions(ws PRIVATE WSCALING_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(ws PRIVATE
     magpiefx
+    Qt6::DBus
     Qt6::Core
     Qt6::Gui
     Qt6::Widgets
@@ -155,6 +157,10 @@ add_test(NAME screenshot
 set_tests_properties(screenshot PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 120
     SKIP_RETURN_CODE 77)
 # GAP-002（窗口化几何/宽高比/切换不重开捕获）+ GAP-003（裁剪抓帧与映射）
+# 真实输入层：虚拟光标累积 / 工具栏热区 / 坐标映射 / --input=auto 回退决策（离线，不需要 DISPLAY）
+add_test(NAME input_mapping COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --input-selftest)
+set_tests_properties(input_mapping PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
 add_test(NAME windowed_crop COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --p1-selftest)
 set_tests_properties(windowed_crop PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 180
     SKIP_RETURN_CODE 77)
