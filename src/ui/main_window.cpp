@@ -1,5 +1,7 @@
 #include "main_window.h"
 
+#include "core/host/shortcuts.h"
+#include "core/host/state_guard.h"
 #include "core/settings/profile_matcher.h"
 #include "pages.h"
 #include "scaling_controller.h"
@@ -88,9 +90,29 @@ MainWindow::MainWindow(QWidget* parent)
 
     connect(m_controller, &ScalingController::started, this, &MainWindow::onScaleStarted);
     connect(m_controller, &ScalingController::stopped, this, &MainWindow::onScaleStopped);
+    connect(m_controller, &ScalingController::shortcutFailed, this,
+            [this](const QString& name, const QString& combo, const QString& reason) {
+                reportShortcutFailure(name, combo, reason);
+            });
+    connect(m_controller, &ScalingController::screenshotSaved, this,
+            [this](const QString& path) { notify(QStringLiteral("截图已保存：%1").arg(path), false); });
+    connect(m_controller, &ScalingController::screenshotFailed, this,
+            [this](const QString& error) { notify(QStringLiteral("截图失败：%1").arg(error), true); });
 
     buildUi();
     createTray();
+
+    // GAP-006：非放大期间也要有全局热键（Ctrl+Alt+M 开始放大）。
+    m_idleShortcuts = new ws::Shortcuts(this);
+    connect(m_idleShortcuts, &ws::Shortcuts::registrationFailed, this,
+            &MainWindow::reportShortcutFailure);
+    applyIdleShortcuts();
+
+    // DEBT-001：上次异常退出的残留状态提示（main.cpp 已同时写到 stderr）。
+    const QString staleNotice = ws::staleStateNotice();
+    if (!staleNotice.isEmpty()) {
+        notify(staleNotice, true);
+    }
 
     if (qEnvironmentVariable("WS_AUTO_SCALE") == QLatin1String("1")) {
         m_foregroundPoll = new QTimer(this);
@@ -188,7 +210,16 @@ void MainWindow::rebuildPages()
                                        text("nav.about")));
     m_nav->blockSignals(false);
 
-    connect(m_home, &HomePage::settingsChanged, this, &MainWindow::scheduleSave);
+    connect(m_home, &HomePage::settingsChanged, this, [this] {
+        // GAP-006：放大中改热键要真正重新注册；空闲时刷新空闲态抓取。
+        if (m_controller->running()) {
+            m_controller->applyShortcuts(m_settings.shortcuts);
+            m_controller->setTouchEnabled(m_settings.touchEnabled);
+        } else {
+            applyIdleShortcuts();
+        }
+        scheduleSave();
+    });
     connect(m_home, &HomePage::scaleRequested, this, &MainWindow::startScaling);
     connect(m_home, &HomePage::stopRequested, m_controller, &ScalingController::stop);
     connect(m_modes, &ScalingModesPage::settingsChanged, this, [this] {
@@ -261,6 +292,11 @@ void MainWindow::createTray()
             m_controller->stop();
         }
     });
+    m_trayMenu->addAction(text("home.screenshot"), this, [this] {
+        if (m_controller && m_controller->running()) {
+            m_controller->takeScreenshot();
+        }
+    });
     m_trayMenu->addSeparator();
     m_trayMenu->addAction(text("tray.quit"), this, [this] {
         m_quitting = true;
@@ -326,6 +362,8 @@ void MainWindow::startScaling(unsigned long windowId)
 void MainWindow::onScaleStarted()
 {
     m_restoreAfterScale = isVisible();
+    // 放大期间由 HostSession::Shortcuts 独占抓取，这里必须先释放，否则触发 BadAccess。
+    releaseIdleShortcuts();
     saveNow();
     hide();
     if (m_about && m_controller) {
@@ -335,10 +373,82 @@ void MainWindow::onScaleStarted()
 
 void MainWindow::onScaleStopped()
 {
+    applyIdleShortcuts();
     if (m_restoreAfterScale) {
         showMainWindow();
     }
     m_restoreAfterScale = false;
+}
+
+void MainWindow::applyIdleShortcuts()
+{
+    if (!m_idleShortcuts || !m_controller || m_controller->running()) {
+        return;
+    }
+    QStringList warnings;
+    m_idleShortcuts->open();
+    m_idleShortcuts->apply(m_settings.shortcuts, &warnings);
+    for (const QString& warning : warnings) {
+        std::fprintf(stderr, "ws: %s\n", warning.toUtf8().constData());
+    }
+    const QVector<ws::ShortcutRegistration> regs = m_idleShortcuts->registrations();
+    int okCount = 0;
+    for (const ws::ShortcutRegistration& reg : regs) {
+        if (reg.ok()) {
+            ++okCount;
+        }
+    }
+    std::printf("[ui] 空闲态热键 %d/%d 注册成功（放大中由 HostSession 重新注册）\n", okCount,
+                int(regs.size()));
+    std::fflush(stdout);
+}
+
+void MainWindow::releaseIdleShortcuts()
+{
+    if (m_idleShortcuts) {
+        m_idleShortcuts->close();
+    }
+}
+
+void MainWindow::notify(const QString& text, bool warning)
+{
+    if (text.isEmpty()) {
+        return;
+    }
+    std::fprintf(warning ? stderr : stdout, "ws: %s\n", text.toUtf8().constData());
+    statusBar()->showMessage(text, warning ? 15000 : 6000);
+    if (m_tray && m_tray->isVisible()) {
+        m_tray->showMessage(QStringLiteral("windowScaling"), text,
+                            warning ? QSystemTrayIcon::Warning : QSystemTrayIcon::Information, 6000);
+    }
+}
+
+void MainWindow::reportShortcutFailure(const QString& name, const QString& combo,
+                                       const QString& reason)
+{
+    // stderr 立刻打印（可复制粘贴排查），界面提示聚合成一条。
+    std::fprintf(stderr, "ws: 全局热键注册失败：%s（%s）—— %s\n", name.toUtf8().constData(),
+                 combo.toUtf8().constData(), reason.toUtf8().constData());
+    m_pendingShortcutFailures << QStringLiteral("%1（%2）：%3").arg(name, combo, reason);
+    if (m_shortcutNoticePending) {
+        return;
+    }
+    m_shortcutNoticePending = true;
+    QTimer::singleShot(200, this, [this] {
+        m_shortcutNoticePending = false;
+        if (m_pendingShortcutFailures.isEmpty()) {
+            return;
+        }
+        const int count = m_pendingShortcutFailures.size();
+        const QString message =
+            count == 1 ? QStringLiteral("全局热键注册失败：%1").arg(m_pendingShortcutFailures.first())
+                       : QStringLiteral("全局热键注册失败（%1 项）：%2")
+                             .arg(count)
+                             .arg(m_pendingShortcutFailures.join(QStringLiteral("；")));
+        m_pendingShortcutFailures.clear();
+        // notify() 同时写 stderr + 状态栏 + 托盘气泡；放大中主窗口隐藏，气泡是可见通道。
+        notify(message, true);
+    });
 }
 
 void MainWindow::pollForeground()

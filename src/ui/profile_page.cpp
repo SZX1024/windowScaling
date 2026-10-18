@@ -264,7 +264,7 @@ void ProfilePage::rebuildFields()
     auto* performance = new SettingsGroup(text("profiles.group.performance"), m_fieldHost);
     auto* limitToggle = makeSwitch(profile->frameRateLimitEnabled, nullptr);
     auto* maxRate = new QSpinBox();
-    maxRate->setRange(5, 240);
+    maxRate->setRange(10, 1000);
     maxRate->setSuffix(QStringLiteral(" FPS"));
     maxRate->setValue(profile->maxFrameRate);
     maxRate->setEnabled(profile->frameRateLimitEnabled);

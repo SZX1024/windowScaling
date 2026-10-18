@@ -160,3 +160,29 @@ endif()
 set_target_properties(ws PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
 )
+
+# ---- 三个离线自检注册进 CTest（shortcut / touch / screenshot，均需要 X display）----
+# 三个自检都在 QApplication 构造后由 Q_COREAPP_STARTUP_FUNCTION 触发：命中 --xxx-selftest
+# 就跑完整自检并 std::exit，不需要事件循环。DISPLAY / XAUTHORITY 从配置期环境继承；
+# 若配置时没有 DISPLAY（例如纯 CI 容器），回落 :0；测试失败时先确认能连上该 display。
+if(DEFINED ENV{DISPLAY} AND NOT "$ENV{DISPLAY}" STREQUAL "")
+    set(WS_TEST_DISPLAY "$ENV{DISPLAY}")
+else()
+    set(WS_TEST_DISPLAY ":0")
+endif()
+set(WS_SELFTEST_ENV "DISPLAY=${WS_TEST_DISPLAY}")
+if(DEFINED ENV{XAUTHORITY} AND NOT "$ENV{XAUTHORITY}" STREQUAL "")
+    list(APPEND WS_SELFTEST_ENV "XAUTHORITY=$ENV{XAUTHORITY}")
+endif()
+message(STATUS "ws self-tests: DISPLAY=${WS_TEST_DISPLAY}（失败先确认能连上该 display）")
+
+add_test(NAME shortcut COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --shortcut-selftest)
+set_tests_properties(shortcut PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 60
+    SKIP_RETURN_CODE 77)
+add_test(NAME touch COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --touch-selftest)
+set_tests_properties(touch PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 60
+    SKIP_RETURN_CODE 77)
+add_test(NAME screenshot
+    COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --screenshot-selftest ${CMAKE_BINARY_DIR}/test-screenshots)
+set_tests_properties(screenshot PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 120
+    SKIP_RETURN_CODE 77)

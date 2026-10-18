@@ -1,5 +1,6 @@
 #include "host_app.h"
 
+#include "alignment_names.h"
 #include "capture.h"
 #include "host_session.h"
 #include "hotkeys.h"
@@ -8,15 +9,20 @@
 #include "x11_source.h"
 
 #include "parser.h"
+#include "profile_matcher.h"
+#include "settings.h"
 
 #include <QApplication>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
 #include <QPainter>
 #include <QScreen>
 #include <QEventLoop>
+#include <QPointingDevice>
 #include <QSet>
+#include <QTouchEvent>
 #include <QThread>
 #include <QTimer>
 #include <QVector>
@@ -292,6 +298,43 @@ private:
     bool m_animating = true;
 };
 
+//! 验收钩子（仅环境变量触发，缺省全部关闭）。KWin/Wayland 下既无法合成真实按键，
+//! 也拿不到真实触摸屏事件，因此用它们覆盖「信号 -> 宿主 -> X 注入/落盘」这一段；
+//! 物理按键与真实触屏仍需人工确认（见 KNOWN-ISSUES UNV-001/UNV-004）。
+void installAcceptanceHooks(HostSession& session, const ws::settings::Shortcuts& shortcuts)
+{
+    const int shotAfterMs = qEnvironmentVariableIntValue("WSCALING_SCREENSHOT_AFTER_MS");
+    if (shotAfterMs > 0) {
+        QTimer::singleShot(shotAfterMs, &session, &HostSession::takeScreenshot);
+    }
+
+    if (qEnvironmentVariableIsSet("WSCALING_REHOTKEY")) {
+        // GAP-006：放大中改热键 -> 重新 apply（先 XUngrabKey 再抓新的组合键）。
+        ws::settings::Shortcuts changed = shortcuts;
+        changed.screenshot = QStringLiteral("Ctrl+Alt+J");
+        QTimer::singleShot(1500, &session, [&session, changed] {
+            std::printf("[hook] 模拟放大中修改截图热键为 %s\n", changed.screenshot.toUtf8().constData());
+            std::fflush(stdout);
+            session.applyShortcuts(changed);
+        });
+    }
+
+    if (qEnvironmentVariableIsSet("WSCALING_TOUCH_SIM")) {
+        // GAP-007：Qt 6 的 QEventPoint 没有公开 setter，无法从外部合成 QTouchEvent；
+        // 这里走 RenderGLWidget::simulateTouchForTest（与 QTouchEvent 同一落地点：
+        // dispatchTouchPhase -> mapToGame -> touchPhase -> Injector::touch*）。
+        // 未覆盖的只有「真实触摸屏 -> Qt 事件」这一段，需人工验证。
+        auto sendTouch = [&session](int phase, const QPoint& local) {
+            if (RenderGLWidget* widget = session.gl()) {
+                widget->simulateTouchForTest(phase, local);
+            }
+        };
+        QTimer::singleShot(1200, &session, [sendTouch] { sendTouch(0, QPoint(400, 300)); });
+        QTimer::singleShot(1300, &session, [sendTouch] { sendTouch(1, QPoint(520, 360)); });
+        QTimer::singleShot(1400, &session, [sendTouch] { sendTouch(2, QPoint(520, 360)); });
+    }
+}
+
 } // namespace
 
 unsigned long pickTargetWindow(X11CaptureEngine& capture)
@@ -359,12 +402,35 @@ int runScaling(const Options& options, const Config& config)
     }
 
     const QRect targetRect = probe.targetRect();
+    const QString probeTitle = probe.getWindowTitle(target);
     std::printf("target: 0x%lx '%s' [%s] %dx%d+%d+%d\n", target,
                 probe.getWindowTitle(target).toUtf8().constData(),
                 probe.getWindowClass(target).toUtf8().constData(), targetRect.width(),
                 targetRect.height(), targetRect.x(), targetRect.y());
     std::fflush(stdout);
     probe.close();
+
+    // GAP-004/005/006/007/008/009：CLI 路径同样从 settings 取配置档，
+    // 否则 --scale 起来以后对齐/限帧/热键/触控/截图全部不生效（此前只有 UI 路径应用）。
+    ws::settings::AppSettings appSettings;
+    if (QFileInfo::exists(ws::settings::settingsFilePath())) {
+        QString settingsError;
+        if (!ws::settings::loadSettings(&appSettings, &settingsError) && !settingsError.isEmpty()) {
+            std::fprintf(stderr, "ws: %s\n", settingsError.toUtf8().constData());
+        }
+    } else {
+        appSettings = ws::settings::defaultSettings();
+    }
+    const ws::settings::WindowIdentity identity = ws::settings::queryWindowIdentity(target);
+    const ws::settings::Profile& profile =
+        ws::settings::profileFor(appSettings, identity.winClass, identity.processName);
+    magpiefx::OutputAlignment alignment = magpiefx::OutputAlignment::Center;
+    if (!ws::outputAlignmentFromSetting(profile.outputAlignment, &alignment)) {
+        alignment = magpiefx::OutputAlignment::Center;
+        std::fprintf(stderr, "ws: 配置档「%s」的输出对齐 '%s' 无法识别，已回退 center\n",
+                     profile.name.toUtf8().constData(),
+                     profile.outputAlignment.toUtf8().constData());
+    }
 
     HostSession::Setup setup;
     setup.target = target;
@@ -374,6 +440,17 @@ int runScaling(const Options& options, const Config& config)
     setup.chain = config.chain;
     setup.chainName = QStringLiteral("默认");
     setup.modes = buildModeList(config);
+    setup.shortcuts = appSettings.shortcuts;
+    // WSCALING_TOUCH_SIM 是触摸屏验收钩子：没有真实触屏时也要打开注入通道。
+    setup.touchEnabled = appSettings.touchEnabled || qEnvironmentVariableIsSet("WSCALING_TOUCH_SIM");
+    setup.screenshotDirectory = appSettings.screenshotDirectory;
+    setup.screenshotTemplate = appSettings.screenshotTemplate;
+    setup.screenshotTitle = probeTitle;
+    setup.screenshotProcess = identity.processName;
+    setup.alignment = alignment;
+    setup.frameRateLimitEnabled = profile.frameRateLimitEnabled;
+    setup.maxFrameRate = profile.maxFrameRate;
+    setup.toolbarState = ToolbarState::AutoHide;
 
     HostSession session;
     QString error;
@@ -400,7 +477,26 @@ int runScaling(const Options& options, const Config& config)
                     .constData());
     std::printf("overlay: %dx%d  Esc 退出 F1 HUD F2 模式 F3 等比/整数\n",
                 setup.overlayGeometry.width(), setup.overlayGeometry.height());
+    std::printf("config: 配置档=%s 对齐=%s 限帧=%s 触控=%s 截图目录=%s\n",
+                profile.name.toUtf8().constData(),
+                magpiefx::outputAlignmentName(alignment).toUtf8().constData(),
+                profile.frameRateLimitEnabled
+                    ? QStringLiteral("%1 fps").arg(qBound(10, profile.maxFrameRate, 1000))
+                          .toUtf8()
+                          .constData()
+                    : "off",
+                setup.touchEnabled ? "on" : "off",
+                (appSettings.screenshotDirectory.isEmpty() ? QStringLiteral("(缺省)")
+                                                           : appSettings.screenshotDirectory)
+                    .toUtf8()
+                    .constData());
+    const int shortcutTotal = int(session.shortcutReport().size());
+    std::printf("hotkey: 注册成功 %d/%d，失败 %d（详见上面的 [hotkey] 行）\n",
+                shortcutTotal - session.shortcutFailures(), shortcutTotal,
+                session.shortcutFailures());
     std::fflush(stdout);
+
+    installAcceptanceHooks(session, appSettings.shortcuts);
 
     quint64 captured = 0;
     QElapsedTimer clock;
@@ -422,6 +518,7 @@ int runScaling(const Options& options, const Config& config)
     });
 
     X11Source::Stats finalStats;
+    Injector::Stats finalInjector;
     int finalRenders = 0;
     QString finalGpu;
     QTimer frame;
@@ -445,6 +542,9 @@ int runScaling(const Options& options, const Config& config)
         widget->update();
         // aboutToQuit 会先拆掉会话，因此每帧留一份快照供退出后汇总。
         finalStats = source->stats();
+        if (session.injector()) {
+            finalInjector = session.injector()->stats();
+        }
         finalRenders = widget->renderedFrames();
         finalGpu = widget->gpuSummary();
     });
@@ -523,6 +623,14 @@ int runScaling(const Options& options, const Config& config)
     guard.stop();
 
     setEmergencySource(nullptr);
+    // aboutToQuit 会先拆掉 Injector，因此注入统计用每帧快照（finalInjector）。
+    std::printf("[injector] motion=%d press=%d release=%d wheel=%d dropped=%d 重投=%d | "
+                "touch down/motion/up=%d/%d/%d skipped=%d\n",
+                finalInjector.motion, finalInjector.press, finalInjector.release,
+                finalInjector.wheel, finalInjector.dropped, finalInjector.redirected,
+                finalInjector.touchDown, finalInjector.touchMotion, finalInjector.touchUp,
+                finalInjector.touchSkipped);
+    std::fflush(stdout);
     session.stop();
 
     const int renders = finalRenders;
@@ -787,8 +895,13 @@ int runSelftest(const Options& options, const Config& config)
         exitCode = primaryPass ? 0 : 1;
     };
 
-    QTimer::singleShot(3000, &target, [&] { report(); });
-    QTimer::singleShot(3100, qApp, &QCoreApplication::quit);
+    // 先取证再退出：主循环被 GL 着色器编译卡住时，3000ms 的取证与 3100ms 的 quit
+    // 可能在同一批到期，此时 quit 先执行会拆掉会话，导致 report 读到空会话（已踩到一次）。
+    QTimer::singleShot(3000, &target, [&] {
+        report();
+        QCoreApplication::quit();
+    });
+    QTimer::singleShot(5000, qApp, &QCoreApplication::quit); // 兜底，正常路径不会走到
 
     QTimer guard;
     guard.setInterval(150);

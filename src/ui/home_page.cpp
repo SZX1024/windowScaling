@@ -8,6 +8,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QScreen>
 #include <QSpinBox>
@@ -106,6 +107,24 @@ HomePage::HomePage(ws::settings::AppSettings* settings, QWidget* parent)
         emit settingsChanged();
     });
     toolbar->addCard(text("home.screenshot"), QString(), screenshot);
+
+    auto* shotDir = new QLineEdit(m_settings->screenshotDirectory, frame);
+    shotDir->setMinimumWidth(260);
+    shotDir->setPlaceholderText(text("home.screenshotDir.ph"));
+    connect(shotDir, &QLineEdit::textEdited, this, [this](const QString& value) {
+        m_settings->screenshotDirectory = value;
+        emit settingsChanged();
+    });
+    toolbar->addCard(text("home.screenshotDir"), QString(), shotDir);
+
+    auto* shotTemplate = new QLineEdit(m_settings->screenshotTemplate, frame);
+    shotTemplate->setMinimumWidth(260);
+    shotTemplate->setPlaceholderText(text("home.screenshotTemplate.ph"));
+    connect(shotTemplate, &QLineEdit::textEdited, this, [this](const QString& value) {
+        m_settings->screenshotTemplate = value;
+        emit settingsChanged();
+    });
+    toolbar->addCard(text("home.screenshotTemplate"), text("home.screenshot.desc"), shotTemplate);
     frame->addWidget(toolbar);
 
     // ---- 高级 ----
@@ -124,6 +143,12 @@ HomePage::HomePage(ws::settings::AppSettings* settings, QWidget* parent)
     advanced->addCard(text("home.inlineParams"), text("home.inlineParams.desc"),
                       makeSwitch(m_settings->inlineEffectParams, [this](bool on) {
                           m_settings->inlineEffectParams = on;
+                          emit settingsChanged();
+                      }));
+    // GAP-007：配置里的 touchEnabled 在这里有对应开关（缺省 false）。
+    advanced->addCard(text("home.touch"), text("home.touch.desc"),
+                      makeSwitch(m_settings->touchEnabled, [this](bool on) {
+                          m_settings->touchEnabled = on;
                           emit settingsChanged();
                       }));
 

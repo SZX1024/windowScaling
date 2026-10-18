@@ -5,6 +5,7 @@
 
 #include <QMainWindow>
 #include <QString>
+#include <QStringList>
 
 class QCloseEvent;
 class QListWidget;
@@ -12,6 +13,10 @@ class QMenu;
 class QStackedWidget;
 class QSystemTrayIcon;
 class QTimer;
+
+namespace ws {
+class Shortcuts;
+}
 
 namespace ws::ui {
 
@@ -53,6 +58,12 @@ private:
     void onScaleStarted();
     void onScaleStopped();
     void pollForeground();
+    //! GAP-006：非放大期间的全局热键（Ctrl+Alt+M 开始放大等）。
+    void applyIdleShortcuts();
+    void releaseIdleShortcuts();
+    //! 可见提示：状态栏 + 托盘气泡（放大中主窗口是隐藏的，气泡是唯一可见通道）。
+    void notify(const QString& text, bool warning);
+    void reportShortcutFailure(const QString& name, const QString& combo, const QString& reason);
 
     ws::settings::AppSettings m_settings;
     EffectCatalog m_catalog;
@@ -69,8 +80,12 @@ private:
     QSystemTrayIcon* m_tray = nullptr;
     QMenu* m_trayMenu = nullptr;
     ScalingController* m_controller = nullptr;
+    ws::Shortcuts* m_idleShortcuts = nullptr;
     QTimer* m_saveTimer = nullptr;
     QTimer* m_foregroundPoll = nullptr;
+    //! 同一批热键注册失败聚合成一条提示（避免一次启动弹四个托盘气泡）。
+    QStringList m_pendingShortcutFailures;
+    bool m_shortcutNoticePending = false;
 
     bool m_trayForced = false;
     bool m_quitting = false;

@@ -1,6 +1,7 @@
 #include "scaling_controller.h"
 
 #include "core/capture/x11_source.h"
+#include "core/host/alignment_names.h"
 #include "core/host/host_app.h"
 #include "core/host/host_session.h"
 #include "core/host/render_view.h"
@@ -65,17 +66,27 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     const ws::settings::ScalingMode* mode =
         ws::settings::scalingModeFor(settings, profile.scalingMode);
 
+    // GAP-001：把界面里的 scalingType/scale 一并带进宿主链（否则只存不用）。
+    const auto toChainEntry = [](const ws::settings::EffectEntry& entry) {
+        ws::ChainEntry node;
+        node.effect = entry.effect;
+        node.params = entry.params;
+        node.scalingType = entry.scalingType;
+        node.scale = entry.scale;
+        return node;
+    };
+
     QVector<ws::ChainEntry> chain;
     QString modeName = QStringLiteral("默认");
     if (mode) {
         modeName = mode->name;
         for (const ws::settings::EffectEntry& entry : mode->effects) {
-            chain.append(ws::ChainEntry{entry.effect, entry.params});
+            chain.append(toChainEntry(entry));
         }
     }
     if (chain.isEmpty() && !settings.chain.isEmpty()) {
         for (const ws::settings::EffectEntry& entry : settings.chain) {
-            chain.append(ws::ChainEntry{entry.effect, entry.params});
+            chain.append(toChainEntry(entry));
         }
     }
 
@@ -84,7 +95,7 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
         ws::Mode converted;
         converted.name = item.name;
         for (const ws::settings::EffectEntry& entry : item.effects) {
-            converted.chain.append(ws::ChainEntry{entry.effect, entry.params});
+            converted.chain.append(toChainEntry(entry));
         }
         modes.append(converted);
     }
@@ -95,6 +106,15 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
         modes.append(fallback);
     }
 
+    // GAP-005：输出对齐（配置档字符串 -> 枚举，无法识别时居中并提示）。
+    magpiefx::OutputAlignment alignment = magpiefx::OutputAlignment::Center;
+    if (!ws::outputAlignmentFromSetting(profile.outputAlignment, &alignment)) {
+        alignment = magpiefx::OutputAlignment::Center;
+        std::fprintf(stderr, "ws: 配置档「%s」的输出对齐 '%s' 无法识别，已回退 center\n",
+                     profile.name.toUtf8().constData(),
+                     profile.outputAlignment.toUtf8().constData());
+    }
+
     HostSession::Setup setup;
     setup.target = target;
     setup.targetRect = targetRect;
@@ -103,6 +123,17 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     setup.chain = chain;
     setup.chainName = modeName;
     setup.modes = modes;
+    // GAP-004/005/006/007/008/009：全部经 Setup 交给 HostSession，CLI 路径也走同一条。
+    setup.shortcuts = settings.shortcuts;
+    setup.touchEnabled = settings.touchEnabled;
+    setup.screenshotDirectory = settings.screenshotDirectory;
+    setup.screenshotTemplate = settings.screenshotTemplate;
+    setup.screenshotTitle = title;
+    setup.screenshotProcess = identity.processName;
+    setup.alignment = alignment;
+    setup.frameRateLimitEnabled = profile.frameRateLimitEnabled;
+    setup.maxFrameRate = profile.maxFrameRate;
+    setup.toolbarState = ToolbarState::AutoHide;
 
     auto session = std::make_unique<HostSession>();
     session->setQuitOnEscape(false);
@@ -110,6 +141,12 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
             Qt::QueuedConnection);
     connect(session.get(), &HostSession::targetLost, this, &ScalingController::stop,
             Qt::QueuedConnection);
+    connect(session.get(), &HostSession::shortcutFailed, this,
+            &ScalingController::shortcutFailed);
+    connect(session.get(), &HostSession::screenshotSaved, this,
+            &ScalingController::screenshotSaved);
+    connect(session.get(), &HostSession::screenshotFailed, this,
+            &ScalingController::screenshotFailed);
     if (!session->start(setup, error)) {
         return false;
     }
@@ -118,24 +155,19 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     m_renderer = m_session->gl() ? m_session->gl()->rendererName() : QString();
     ws::setEmergencySource(m_session->source());
 
-    // 渲染层设置：输出对齐（GAP-005）、帧率限制（GAP-004）、工具栏三态（GAP-009）。
+    // 渲染层设置（对齐/限帧/工具栏）已由 HostSession 按 Setup 应用，这里只汇报配置档来源。
     RenderGLWidget* widget = m_session->gl();
     if (widget) {
-        magpiefx::OutputAlignment alignment = magpiefx::OutputAlignment::Center;
-        if (!magpiefx::outputAlignmentFromName(profile.outputAlignment, &alignment)) {
-            alignment = magpiefx::OutputAlignment::Center;
-        }
-        widget->setOutputAlignment(alignment);
-        widget->setFrameRateLimit(profile.frameRateLimitEnabled, profile.maxFrameRate);
-        widget->setToolbarState(ToolbarState::AutoHide);
         // 工具栏「停止」按钮：只结束本次放大会话，不退出进程。
         connect(widget, &RenderGLWidget::stopRequested, this, &ScalingController::stop,
                 Qt::QueuedConnection);
-        std::printf("[ui] 渲染层: 对齐=%s 限帧=%s 工具栏=AutoHide\n",
+        std::printf("[ui] 配置档「%s」: 对齐=%s 限帧=%s 工具栏=AutoHide 触控=%s\n",
+                    profile.name.toUtf8().constData(),
                     magpiefx::outputAlignmentName(alignment).toUtf8().constData(),
                     profile.frameRateLimitEnabled
                         ? QStringLiteral("%1 fps（配置 %2）").arg(qBound(10, profile.maxFrameRate, 1000)).arg(profile.maxFrameRate).toUtf8().constData()
-                        : "off");
+                        : "off",
+                    settings.touchEnabled ? "on" : "off");
         std::fflush(stdout);
     }
 
@@ -171,6 +203,31 @@ void ScalingController::stop()
     m_session.reset();
     m_target = 0;
     emit stopped();
+}
+
+int ScalingController::applyShortcuts(const ws::settings::Shortcuts& shortcuts)
+{
+    if (!m_session) {
+        return 0;
+    }
+    std::printf("[ui] 热键设置变更 -> 重新注册\n");
+    std::fflush(stdout);
+    m_session->applyShortcuts(shortcuts);
+    return m_session->shortcutFailures();
+}
+
+void ScalingController::setTouchEnabled(bool on)
+{
+    if (m_session) {
+        m_session->setTouchEnabled(on);
+    }
+}
+
+void ScalingController::takeScreenshot()
+{
+    if (m_session) {
+        m_session->takeScreenshot();
+    }
 }
 
 void ScalingController::tick()

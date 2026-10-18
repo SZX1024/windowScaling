@@ -2,11 +2,13 @@
 
 #include "effect_desc.h"
 #include "pipeline.h"
+#include "toolbar_state.h"
 
 #include <QElapsedTimer>
 #include <QImage>
 #include <QOpenGLWidget>
 #include <QPoint>
+#include <QPointF>
 #include <QRect>
 #include <QSize>
 #include <QString>
@@ -31,14 +33,6 @@ class QOpenGLFunctions_4_3_Core;
 namespace magpiefx {
 class Pipeline;
 }
-
-//! 顶部工具栏三态（GAP-009，对齐 Magpie 语义）。
-//! Off 不画；Always 常驻；AutoHide 鼠标靠近屏幕顶部显示、离开 2 秒隐藏。
-enum class ToolbarState {
-    Off,
-    Always,
-    AutoHide,
-};
 
 //! 用 magpiefx::Pipeline 渲染的 GL 视图：捕获帧 -> 效果链 -> 九宫格对齐呈现 + HUD + 工具栏。
 //! 所有 GL 资源在 paintGL 或析构（makeCurrent 之后）创建与释放。
@@ -73,6 +67,21 @@ public:
     ToolbarState toolbarState() const { return m_toolbarState; }
     bool toolbarVisible() const { return m_toolbarVisible; }
 
+    //! GAP-007：开启后把单点 QTouchEvent 换算成 gameLocal 并通过 touchPhase 发出。
+    void setTouchEnabled(bool on) { m_touchEnabled = on; }
+    bool touchEnabled() const { return m_touchEnabled; }
+
+    //! GAP-008：从最终渲染纹理读回一帧（glGetTexImage，非窗口 grab）；
+    //! 纹理不可用时退回 grabFramebuffer()。要求 widget 已 show()。
+    QImage takeOutputFrame();
+
+    //! 每一级的实际尺寸（GAP-001 验证用）："Bilinear 1280x720->2560x1440(Fit)"。
+    QString stageSummary() const;
+
+    //! 自检接缝（与 ws::Shortcuts::handleKeyPressForTest 同性质）：不依赖真实触摸屏，
+    //! 按 phase 0=按下 1=移动 2=抬起 + 控件内坐标走与 QTouchEvent 完全相同的代码路径。
+    void simulateTouchForTest(int phase, const QPoint& local);
+
     QRect destRect() const { return m_dest; }
     QSize sourceSize() const { return m_src; }
     QPoint mapToGame(const QPoint& local) const;
@@ -98,6 +107,10 @@ public:
 signals:
     void framePainted();
     void stopRequested();
+    //! 工具栏（第四个按钮）或快捷键触发的截图请求（GAP-008）。
+    void screenshotRequested();
+    //! GAP-007 单点触控：phase 0=按下 1=移动 2=抬起（多指只跟第一根触点）。
+    void touchPhase(int phase, const QPoint& gameLocal);
     void pointerMoved(const QPoint& gameLocal, unsigned int state);
     void pointerButton(int button, bool pressed, const QPoint& gameLocal, unsigned int state);
     void pointerWheel(int notches, bool up, const QPoint& gameLocal, unsigned int state);
@@ -112,10 +125,12 @@ protected:
     void leaveEvent(QEvent* event) override;
     void showEvent(QShowEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
+    //! QWidget 没有 touchEvent 虚函数：触摸走 QEvent::TouchBegin/Update/End。
+    bool event(QEvent* event) override;
 
 private:
     //! None 是 X11 的宏，这里用 NoAction 避开。
-    enum class ToolbarAction { NoAction, Stop, ToggleScale, ToggleHud };
+    enum class ToolbarAction { NoAction, Stop, ToggleScale, ToggleHud, Screenshot };
 
     void buildProgram();
     void applyPendingChain();
@@ -131,6 +146,8 @@ private:
     void updateToolbarVisibility(qint64 nowNsecs);
     void reportStats(qint64 nowNsecs);
     void advancePresentDeadline(qint64 nowNsecs);
+    //! QTouchEvent 与 simulateTouchForTest 共用的落地点：local 是控件内坐标。
+    void dispatchTouchPhase(int phase, const QPoint& local);
     void updateFps();
     //! WSCALING_ALIGN_TEST=1：渲染层自检（对齐包围盒 + 每效果缩放类型）。
     void runRenderLayerChecks(unsigned int texture);
@@ -194,6 +211,11 @@ private:
 
     ToolbarState m_toolbarState = ToolbarState::AutoHide;
     bool m_toolbarVisible = false;
+    bool m_touchEnabled = false;
+    //! 触控进行中：屏蔽同一时刻 Qt 合成的鼠标事件，避免重复注入。
+    bool m_touchInProgress = false;
+    QPointF m_touchPos;
+    qint64 m_touchEndNs = 0;
     QPoint m_pointerPos = QPoint(-1, -1);
     bool m_pointerInside = false;
     bool m_toolbarPressConsumed = false;

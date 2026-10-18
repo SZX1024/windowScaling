@@ -71,6 +71,11 @@ struct AppSettings {
     bool keepScreenOn = false;
     bool allowScaleMaximized = false;
     bool inlineEffectParams = false;
+    //! GAP-007：触控屏单点映射（缺省关闭）。
+    bool touchEnabled = false;
+    //! GAP-008：截图目录与文件名模板（空 = Screenshot 的缺省值）。
+    QString screenshotDirectory;
+    QString screenshotTemplate;
     QVector<EffectEntry> chain;
     QVector<ScalingMode> scalingModes;
     QVector<Profile> profiles;
@@ -99,7 +104,7 @@ const Profile& profileFor(const AppSettings& settings, const QString& winClass,
 
 const ScalingMode* scalingModeFor(const AppSettings& settings, const QString& name);
 
-//! 链节点 -> host 层的 ChainEntry 视图（参数保留；scalingType/scale 不参与渲染）。
+//! 链节点 -> host 层的 ChainEntry 视图（含 GAP-001 的 scalingType/scale）。
 QStringList scalingModeNames(const AppSettings& settings);
 
 } // namespace ws::settings

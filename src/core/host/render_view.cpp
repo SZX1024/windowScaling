@@ -4,9 +4,11 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QFontMetrics>
 #include <QMouseEvent>
+#include <QTouchEvent>
 #include <QOpenGLBuffer>
 #include <QOpenGLFunctions_4_3_Core>
 #include <QOpenGLShaderProgram>
@@ -61,19 +63,19 @@ unsigned int xStateOf(Qt::MouseButtons buttons)
     return state;
 }
 
-//! 工具栏布局：条 + 三个按钮（停止 / 等比·整数 / HUD）。
+//! 工具栏布局：条 + 四个按钮（停止 / 等比·整数 / HUD / 截图）。
 struct ToolbarLayout {
     QRect bar;
-    QRect buttons[3];
+    QRect buttons[4];
 };
 
 ToolbarLayout toolbarLayoutFor(int viewWidth)
 {
     const int padding = 6;
     const int gap = 6;
-    const int widths[3] = {64, 100, 76};
+    const int widths[4] = {64, 100, 76, 64};
     const int height = 34;
-    int total = padding * 2 + gap * 2;
+    int total = padding * 2 + gap * 3;
     for (int w : widths) {
         total += w;
     }
@@ -81,7 +83,7 @@ ToolbarLayout toolbarLayoutFor(int viewWidth)
     const int x = qMax(0, (viewWidth - total) / 2);
     layout.bar = QRect(x, 10, total, height);
     int cursor = layout.bar.left() + padding;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         layout.buttons[i] = QRect(cursor, layout.bar.top() + (height - 24) / 2, widths[i], 24);
         cursor += widths[i] + gap;
     }
@@ -126,6 +128,8 @@ RenderGLWidget::RenderGLWidget(QWidget* parent)
     setMouseTracking(true);
     setFocusPolicy(Qt::NoFocus);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
+    // GAP-007：不开这个属性 Qt 根本不会投递 QTouchEvent。
+    setAttribute(Qt::WA_AcceptTouchEvents, true);
     m_clock.start();
     m_presentClock.start();
     m_checksPending = qgetenv("WSCALING_ALIGN_TEST") == "1";
@@ -316,6 +320,104 @@ void RenderGLWidget::setToolbarState(ToolbarState state)
     m_toolbarHideAtNs = -1;
     m_forceRepaint = true;
     update();
+}
+
+QImage RenderGLWidget::takeOutputFrame()
+{
+    // GAP-008：直接读最终渲染纹理（glGetTexImage），而不是窗口 grabFrameBuffer ——
+    // 后者会带上 HUD/工具栏，且依赖 compositor。纹理不可用时才退回 grabFramebuffer()。
+    QImage image;
+    if (context() && m_pipeline) {
+        makeCurrent();
+        const unsigned int texture = m_pipeline->outputTexture();
+        const QSize size = m_pipeline->outputSize();
+        if (texture != 0 && size.width() > 0 && size.height() > 0) {
+            QImage raw(size, QImage::Format_RGBA8888);
+            m_gl->glBindTexture(GL_TEXTURE_2D, texture);
+            m_gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            m_gl->glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, raw.bits());
+            m_gl->glBindTexture(GL_TEXTURE_2D, 0);
+            const GLenum error = m_gl->glGetError();
+            if (error == GL_NO_ERROR) {
+                // 纹理第 0 行就是画面顶行（呈现着色器用 vTex.y = 0.5 - y*0.5 采样，
+                // 与把 QImage 顶行上传成纹理第 0 行配套），所以这里不能再翻转一次。
+                image = raw;
+            } else {
+                m_glError = int(error);
+            }
+        }
+        doneCurrent();
+    }
+    if (image.isNull()) {
+        image = grabFramebuffer();
+    }
+    return image;
+}
+
+QString RenderGLWidget::stageSummary() const
+{
+    if (!m_pipeline) {
+        return QString();
+    }
+    QStringList parts;
+    for (const magpiefx::EffectStage& stage : m_pipeline->stages()) {
+        parts << QStringLiteral("%1 %2x%3->%4x%5(%6)")
+                     .arg(stage.name)
+                     .arg(stage.inputSize.width())
+                     .arg(stage.inputSize.height())
+                     .arg(stage.outputSize.width())
+                     .arg(stage.outputSize.height())
+                     .arg(magpiefx::scalingTypeName(stage.scalingType));
+    }
+    return parts.join(QStringLiteral(" | "));
+}
+
+void RenderGLWidget::dispatchTouchPhase(int phase, const QPoint& local)
+{
+    const QPoint game = mapToGame(local);
+    if (phase == 0) {
+        m_touchInProgress = true;
+    } else if (phase == 2) {
+        m_touchInProgress = false;
+        m_touchEndNs = m_presentClock.nsecsElapsed();
+    }
+    emit touchPhase(phase, game);
+}
+
+void RenderGLWidget::simulateTouchForTest(int phase, const QPoint& local)
+{
+    if (!m_touchEnabled) {
+        m_touchEnabled = true;
+    }
+    m_touchPos = QPointF(local);
+    dispatchTouchPhase(phase, local);
+}
+
+bool RenderGLWidget::event(QEvent* event)
+{
+    switch (event->type()) {
+    case QEvent::TouchBegin:
+    case QEvent::TouchUpdate:
+    case QEvent::TouchEnd: {
+        if (!m_touchEnabled) {
+            break;
+        }
+        auto* touch = static_cast<QTouchEvent*>(event);
+        // 只跟第一根手指（多点不支持，见 Injector::touch* 的说明）。
+        if (!touch->points().isEmpty()) {
+            m_touchPos = touch->points().first().position();
+        }
+        const int phase = event->type() == QEvent::TouchBegin
+                              ? 0
+                              : (event->type() == QEvent::TouchEnd ? 2 : 1);
+        dispatchTouchPhase(phase, m_touchPos.toPoint());
+        event->accept();
+        return true;
+    }
+    default:
+        break;
+    }
+    return QOpenGLWidget::event(event);
 }
 
 void RenderGLWidget::applyPendingChain()
@@ -555,6 +657,9 @@ RenderGLWidget::ToolbarAction RenderGLWidget::toolbarActionAt(const QPoint& pos)
     if (layout.buttons[2].contains(pos)) {
         return ToolbarAction::ToggleHud;
     }
+    if (layout.buttons[3].contains(pos)) {
+        return ToolbarAction::Screenshot;
+    }
     return ToolbarAction::NoAction;
 }
 
@@ -577,6 +682,12 @@ void RenderGLWidget::reportStats(qint64 nowNsecs)
                 secs, chainRuns, presents, hud, idle, m_chainRuns, m_presents, pipelineBuilds(),
                 pipelineRebuilds(), m_fps);
     std::fflush(stdout);
+    // GAP-001 证据：每级输入/输出尺寸与生效的缩放类型。
+    const QString stages = stageSummary();
+    if (!stages.isEmpty()) {
+        std::printf("[render] 级尺寸: %s\n", stages.toUtf8().constData());
+        std::fflush(stdout);
+    }
     m_statChainRuns = m_chainRuns;
     m_statPresents = m_presents;
     m_statHudPresents = m_hudPresents;
@@ -683,15 +794,16 @@ void RenderGLWidget::paintToolbar(QPainter& painter)
     painter.setBrush(QColor(20, 20, 24, 210));
     painter.drawRoundedRect(layout.bar, 8, 8);
 
-    const QString labels[3] = {
+    const QString labels[4] = {
         QStringLiteral("停止"),
         m_scaleMode == ScaleMode::Integer ? QStringLiteral("整数") : QStringLiteral("等比"),
         m_hud ? QStringLiteral("HUD 开") : QStringLiteral("HUD 关"),
+        QStringLiteral("截图"),
     };
     QFont font(QStringLiteral("Sans Serif"));
     font.setPixelSize(13);
     painter.setFont(font);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         const bool hovered = layout.buttons[i].contains(m_pointerPos);
         painter.setBrush(hovered ? QColor(70, 110, 170, 230) : QColor(48, 48, 56, 230));
         painter.drawRoundedRect(layout.buttons[i], 6, 6);
@@ -706,6 +818,11 @@ void RenderGLWidget::mouseMoveEvent(QMouseEvent* event)
     const QPoint pos = event->position().toPoint();
     m_pointerPos = pos;
     m_pointerInside = true;
+    // 触控期间（含抬手后 250ms）Qt 合成的鼠标事件不再注入，避免与 touchPhase 重复。
+    if (m_touchInProgress
+        || (m_touchEndNs > 0 && m_presentClock.nsecsElapsed() - m_touchEndNs < 250000000LL)) {
+        return;
+    }
     // 工具栏区域吃掉鼠标事件（不注入给游戏）
     if (m_toolbarVisible && toolbarRect().contains(pos)) {
         m_forceRepaint = true;
@@ -735,6 +852,9 @@ void RenderGLWidget::mousePressEvent(QMouseEvent* event)
     const QPoint pos = event->position().toPoint();
     m_pointerPos = pos;
     m_pointerInside = true;
+    if (m_touchInProgress) {
+        return; // 触控已通过 touchPhase 注入
+    }
     if (m_toolbarVisible) {
         const ToolbarAction action = toolbarActionAt(pos);
         if (action != ToolbarAction::NoAction) {
@@ -748,6 +868,9 @@ void RenderGLWidget::mousePressEvent(QMouseEvent* event)
                 break;
             case ToolbarAction::ToggleHud:
                 setHudVisible(!m_hud);
+                break;
+            case ToolbarAction::Screenshot:
+                emit screenshotRequested();
                 break;
             case ToolbarAction::NoAction:
                 break;
@@ -773,6 +896,10 @@ void RenderGLWidget::mouseReleaseEvent(QMouseEvent* event)
 {
     const QPoint pos = event->position().toPoint();
     m_pointerPos = pos;
+    if (m_touchInProgress
+        || (m_touchEndNs > 0 && m_presentClock.nsecsElapsed() - m_touchEndNs < 250000000LL)) {
+        return;
+    }
     if (m_toolbarPressConsumed) {
         m_toolbarPressConsumed = false;
         return;
@@ -1079,6 +1206,7 @@ void RenderGLWidget::checkToolbar()
     const ToolbarAction stopAction = toolbarActionAt(layout.buttons[0].center());
     const ToolbarAction scaleAction = toolbarActionAt(layout.buttons[1].center());
     const ToolbarAction hudAction = toolbarActionAt(layout.buttons[2].center());
+    const ToolbarAction shotAction = toolbarActionAt(layout.buttons[3].center());
     const bool outsideBar = toolbarActionAt(QPoint(4, 4)) == ToolbarAction::NoAction
                             && toolbarActionAt(QPoint(width() / 2, height() / 2))
                                    == ToolbarAction::NoAction;
@@ -1118,15 +1246,17 @@ void RenderGLWidget::checkToolbar()
                 offHidden ? "ok" : "FAIL", alwaysShown ? "ok" : "FAIL",
                 nearTopShown ? "ok" : "FAIL", stillShownAfterLeaving ? "ok" : "FAIL",
                 hiddenAfter2s ? "ok" : "FAIL");
-    std::printf("[toolbar] 按钮命中: 停止=%s 等比/整数=%s HUD=%s 条外被吃掉=%s | 绘制到 %s 非透明像素=%d\n",
+    std::printf("[toolbar] 按钮命中: 停止=%s 等比/整数=%s HUD=%s 截图=%s 条外被吃掉=%s | 绘制到 %s 非透明像素=%d\n",
                 stopAction == ToolbarAction::Stop ? "ok" : "FAIL",
                 scaleAction == ToolbarAction::ToggleScale ? "ok" : "FAIL",
-                hudAction == ToolbarAction::ToggleHud ? "ok" : "FAIL", outsideBar ? "ok" : "FAIL",
-                path.toUtf8().constData(), lit);
+                hudAction == ToolbarAction::ToggleHud ? "ok" : "FAIL",
+                shotAction == ToolbarAction::Screenshot ? "ok" : "FAIL",
+                outsideBar ? "ok" : "FAIL", path.toUtf8().constData(), lit);
     const bool pass = offHidden && alwaysShown && nearTopShown && stillShownAfterLeaving
                       && hiddenAfter2s && stopAction == ToolbarAction::Stop
                       && scaleAction == ToolbarAction::ToggleScale
-                      && hudAction == ToolbarAction::ToggleHud && outsideBar && lit > 0;
+                      && hudAction == ToolbarAction::ToggleHud
+                      && shotAction == ToolbarAction::Screenshot && outsideBar && lit > 0;
     std::printf("[toolbar] GAP-009 工具栏三态与按钮: %s\n", pass ? "PASS" : "FAIL");
     std::fflush(stdout);
 }

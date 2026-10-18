@@ -21,7 +21,27 @@ QJsonObject entryToJson(const ChainEntry& entry)
         params.insert(it.key(), it.value());
     }
     object.insert(QStringLiteral("params"), params);
+    // GAP-001：字段名与 src/core/settings/settings.cpp 的 GUI schema 完全一致。
+    object.insert(QStringLiteral("scalingType"), entry.scalingType);
+    QJsonObject scale;
+    scale.insert(QStringLiteral("x"), entry.scale.width());
+    scale.insert(QStringLiteral("y"), entry.scale.height());
+    object.insert(QStringLiteral("scale"), scale);
     return object;
+}
+
+//! GAP-001：把 JSON 节点里的 scalingType/scale 读进 ChainEntry（缺省 Fit / 1x1）。
+void readScalingFromJson(const QJsonObject& object, ChainEntry* entry)
+{
+    const QString type = object.value(QStringLiteral("scalingType")).toString().trimmed();
+    if (!type.isEmpty()) {
+        entry->scalingType = type;
+    }
+    const QJsonObject scale = object.value(QStringLiteral("scale")).toObject();
+    if (!scale.isEmpty()) {
+        entry->scale = QSizeF(scale.value(QStringLiteral("x")).toDouble(1.0),
+                              scale.value(QStringLiteral("y")).toDouble(1.0));
+    }
 }
 
 Mode modeFromJson(const QJsonObject& object, bool* ok);
@@ -46,6 +66,7 @@ bool chainFromJson(const QJsonValue& value, QVector<ChainEntry>* out, QString* e
             for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
                 entry.params.insert(it.key(), it.value().toDouble());
             }
+            readScalingFromJson(object, &entry);
         } else {
             if (error) {
                 *error = QStringLiteral("chain 节点必须是字符串或对象");
@@ -89,6 +110,7 @@ QVector<ChainEntry> guiChain(const QJsonValue& value)
         for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
             entry.params.insert(it.key(), it.value().toDouble());
         }
+        readScalingFromJson(object, &entry);
         if (!entry.effect.isEmpty()) {
             chain.append(entry);
         }
@@ -306,7 +328,8 @@ QString configToJson(const Config& config)
     return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented));
 }
 
-QVector<magpiefx::EffectOption> toEffectOptions(const QVector<ChainEntry>& chain)
+QVector<magpiefx::EffectOption> toEffectOptions(const QVector<ChainEntry>& chain,
+                                               QStringList* warnings)
 {
     QVector<magpiefx::EffectOption> options;
     options.reserve(chain.size());
@@ -314,8 +337,35 @@ QVector<magpiefx::EffectOption> toEffectOptions(const QVector<ChainEntry>& chain
         magpiefx::EffectOption option;
         option.name = entry.effect;
         option.parameters = entry.params;
-        option.scalingType = magpiefx::ScalingType::Normal;
-        option.scale = QSizeF(1.0, 1.0);
+
+        // GAP-001：配方层缩放真正进入渲染链。字符串映射大小写不敏感；
+        // "factor" 是 GUI 早期别名，等价于 Normal（倍数）。
+        magpiefx::ScalingType type = magpiefx::ScalingType::Fit;
+        const QString text = entry.scalingType.trimmed();
+        if (!magpiefx::scalingTypeFromName(text, &type)) {
+            if (text.compare(QLatin1String("factor"), Qt::CaseInsensitive) == 0) {
+                type = magpiefx::ScalingType::Normal;
+            } else {
+                type = magpiefx::ScalingType::Fit;
+                if (warnings) {
+                    warnings->append(QStringLiteral("效果 '%1' 的缩放类型 '%2' 无法识别，已回退 Fit")
+                                         .arg(entry.effect, text));
+                }
+            }
+        }
+        option.scalingType = type;
+
+        QSizeF scale = entry.scale;
+        if (scale.width() <= 0.0 || scale.height() <= 0.0) {
+            if (warnings) {
+                warnings->append(QStringLiteral("效果 '%1' 的倍率 %2x%3 无效，已回退 1x1")
+                                     .arg(entry.effect)
+                                     .arg(scale.width())
+                                     .arg(scale.height()));
+            }
+            scale = QSizeF(1.0, 1.0);
+        }
+        option.scale = scale;
         options.append(option);
     }
     return options;

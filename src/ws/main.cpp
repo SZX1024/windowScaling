@@ -10,6 +10,7 @@
 
 #include "config.h"
 #include "host_app.h"
+#include "state_guard.h"
 #include "ui/main_window.h"
 #include "ui/ui_smoke.h"
 #include "x11_source.h"
@@ -80,6 +81,13 @@ int main(int argc, char** argv)
     app.setApplicationName(QStringLiteral("ws"));
     app.setApplicationDisplayName(QStringLiteral("windowScaling ws"));
     ws::installSignalHandlers();
+
+    // DEBT-001：上一次放大若被 SIGKILL 打断，游戏窗口可能仍被压在 _NET_WM_STATE_BELOW 下。
+    // 这里在两条路径（GUI / CLI）之前先清掉残留，并把提示留给 GUI 显示一次。
+    const QString staleNotice = ws::cleanStaleActiveScaleState();
+    if (!staleNotice.isEmpty()) {
+        std::fprintf(stderr, "ws: %s\n", staleNotice.toUtf8().constData());
+    }
 
     ws::Options options;
     bool cliExplicit = false; //!< 出现任一原 CLI 选项 -> 走 runScaling（不启动界面）

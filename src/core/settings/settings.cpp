@@ -262,6 +262,9 @@ QJsonObject settingsToJson(const AppSettings& settings)
     root.insert(QStringLiteral("keepScreenOn"), settings.keepScreenOn);
     root.insert(QStringLiteral("allowScaleMaximized"), settings.allowScaleMaximized);
     root.insert(QStringLiteral("inlineEffectParams"), settings.inlineEffectParams);
+    root.insert(QStringLiteral("touchEnabled"), settings.touchEnabled);
+    root.insert(QStringLiteral("screenshotDirectory"), settings.screenshotDirectory);
+    root.insert(QStringLiteral("screenshotTemplate"), settings.screenshotTemplate);
     root.insert(QStringLiteral("chain"), effectsToJson(settings.chain));
 
     QJsonArray modes;
@@ -314,6 +317,9 @@ bool settingsFromJson(const QJsonObject& root, AppSettings* out, QString* error)
     settings.allowScaleMaximized =
         root.value(QStringLiteral("allowScaleMaximized")).toBool(false);
     settings.inlineEffectParams = root.value(QStringLiteral("inlineEffectParams")).toBool(false);
+    settings.touchEnabled = root.value(QStringLiteral("touchEnabled")).toBool(false);
+    readText("screenshotDirectory", &settings.screenshotDirectory);
+    readText("screenshotTemplate", &settings.screenshotTemplate);
 
     const QVector<EffectEntry> chain = effectsFromJson(root.value(QStringLiteral("chain")));
     if (!chain.isEmpty()) {
