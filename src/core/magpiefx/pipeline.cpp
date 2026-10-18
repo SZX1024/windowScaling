@@ -28,11 +28,26 @@ QString outputAlignmentName(OutputAlignment alignment)
     return QString::fromLatin1(kAlignmentNames[index]);
 }
 
+//! 归一化：去首尾空白、转小写、丢掉 '-'/'_'/空格。
+//! 名字表是 camelCase（topLeft），只 toLower 后逐字比较会让六个多词名字永远匹配失败，
+//! 所以两侧都先归一化再比（topLeft / top-left / top_left / TOPLEFT 等价）。
+static QString normalizedAlignmentName(const QString& name)
+{
+    QString text = name.trimmed().toLower();
+    text.remove(QLatin1Char('-'));
+    text.remove(QLatin1Char('_'));
+    text.remove(QLatin1Char(' '));
+    return text;
+}
+
 bool outputAlignmentFromName(const QString& name, OutputAlignment* out)
 {
-    const QString lower = name.trimmed().toLower();
+    const QString wanted = normalizedAlignmentName(name);
+    if (wanted.isEmpty()) {
+        return false;
+    }
     for (int i = 0; i < 9; ++i) {
-        if (lower == QLatin1String(kAlignmentNames[i])) {
+        if (wanted == normalizedAlignmentName(QString::fromLatin1(kAlignmentNames[i]))) {
             if (out) {
                 *out = static_cast<OutputAlignment>(i);
             }

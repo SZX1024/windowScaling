@@ -196,6 +196,7 @@ struct X11Source::Impl {
     bool dead = false;
     bool needFull = true;
     QRect geometry;
+    QMargins crop; //!< GAP-003：源窗口子矩形（左/上/右/下像素）
     quint64 sequence = 0;
     QElapsedTimer captureClock;
     QElapsedTimer guardClock;
@@ -242,6 +243,19 @@ struct X11Source::Impl {
             trap.sync(dpy);
             pixmap = None;
         }
+    }
+
+    //! 裁剪矩形（相对窗口客户区），始终保证至少 1x1 且落在窗口内。
+    QRect cropRect(int width, int height) const
+    {
+        if (width <= 0 || height <= 0) {
+            return QRect();
+        }
+        const int left = qBound(0, crop.left(), width - 1);
+        const int top = qBound(0, crop.top(), height - 1);
+        const int right = qBound(0, crop.right(), width - 1 - left);
+        const int bottom = qBound(0, crop.bottom(), height - 1 - top);
+        return QRect(left, top, width - left - right, height - top - bottom);
     }
 
     bool readAttributes(XWindowAttributes* attrs)
@@ -588,6 +602,46 @@ void X11Source::setFallbackIntervalMs(int ms)
     d->fallbackMs = qMax(1, ms);
 }
 
+void X11Source::setCropMargins(const QMargins& margins)
+{
+    Impl& s = *d;
+    if (s.crop == margins) {
+        return;
+    }
+    s.crop = margins;
+    if (!s.dpy || s.captured == None) {
+        return; // 还没设定目标：下一次 setTarget/rebuild 自然带上新裁剪
+    }
+    // 裁剪变化走既有重建路径（重命名 pixmap + 重建 SHM），计数进 stats.rebuilds，
+    // 并强制下一帧抓整帧：这样裁剪永远在一个已知完整的 SHM 图上取子矩形。
+    s.needFull = true;
+    if (!s.rebuild()) {
+        s.dead = false; // 下一帧还会重试；不要因为一次重建失败把源标成死的
+        if (!s.lastError.isEmpty()) {
+            std::fprintf(stderr, "ws: 裁剪重建失败：%s\n", s.lastError.toUtf8().constData());
+            std::fflush(stderr);
+        }
+    }
+}
+
+QMargins X11Source::cropMargins() const
+{
+    return d->crop;
+}
+
+QSize X11Source::croppedSize() const
+{
+    if (!d->image) {
+        return QSize();
+    }
+    return d->cropRect(d->image->width, d->image->height).size();
+}
+
+QSize X11Source::windowSize() const
+{
+    return d->image ? QSize(d->image->width, d->image->height) : QSize();
+}
+
 bool X11Source::pollFrame(QImage* out)
 {
     Impl& s = *d;
@@ -697,9 +751,20 @@ bool X11Source::pollFrame(QImage* out)
     if (!out) {
         return true;
     }
-    if (out->width() != width || out->height() != height
+    // GAP-003：裁剪后帧尺寸 = 窗口尺寸 - 四边。抓取仍然是整帧（XShmGetImage 抓进「整窗尺寸」
+    // 的 SHM 图），只把子矩形拷进 out。选这个方案而不是「XShmGetImage 带 x/y/w/h 抓子矩形」：
+    //   * SHM 图尺寸恒等于窗口尺寸 -> 现有的「窗口尺寸变化 -> rebuild」不变量完全不用改；
+    //   * 裁剪矩形越界只会被 cropRect() 夹住；子矩形方案要求 SHM 图尺寸等于裁剪尺寸，
+    //     窗口一变就要维护两套尺寸，且越界会直接 BadMatch；
+    //   * 代价是把子矩形从整帧里再抄一遍（拷贝量按裁剪后尺寸算，比整帧小）。
+    const QRect cropRect = s.cropRect(width, height);
+    const int cropLeft = cropRect.x();
+    const int cropTop = cropRect.y();
+    const int outWidth = cropRect.width();
+    const int outHeight = cropRect.height();
+    if (out->width() != outWidth || out->height() != outHeight
         || out->format() != QImage::Format_RGB32) {
-        *out = QImage(width, height, QImage::Format_RGB32);
+        *out = QImage(outWidth, outHeight, QImage::Format_RGB32);
     }
 
     const int srcStride = s.image->bytes_per_line;
@@ -710,9 +775,11 @@ bool X11Source::pollFrame(QImage* out)
                                     && s.blueMask == 0x000000ffUL);
     const bool direct = fourByte && standardLayout;
     if (direct) {
-        const int copy = qMin(srcStride, dstStride);
-        for (int y = 0; y < height; ++y) {
-            std::memcpy(out->scanLine(y), s.image->data + static_cast<size_t>(y) * srcStride, copy);
+        const int rowBytes = outWidth * 4;
+        for (int y = 0; y < outHeight; ++y) {
+            const char* src = s.image->data + static_cast<size_t>(cropTop + y) * srcStride
+                              + static_cast<size_t>(cropLeft) * 4;
+            std::memcpy(out->scanLine(y), src, qMin(rowBytes, qMin(srcStride, dstStride)));
         }
     } else {
         const unsigned long redMask = s.redMask;
@@ -744,10 +811,10 @@ bool X11Source::pollFrame(QImage* out)
         const unsigned long rMax = maxOf(redMask);
         const unsigned long gMax = maxOf(greenMask);
         const unsigned long bMax = maxOf(blueMask);
-        for (int y = 0; y < height; ++y) {
+        for (int y = 0; y < outHeight; ++y) {
             auto* line = reinterpret_cast<QRgb*>(out->scanLine(y));
-            for (int x = 0; x < width; ++x) {
-                const unsigned long pixel = XGetPixel(s.image, x, y);
+            for (int x = 0; x < outWidth; ++x) {
+                const unsigned long pixel = XGetPixel(s.image, cropLeft + x, cropTop + y);
                 const int r = int(((pixel & redMask) >> rShift) * 255UL / qMax(1UL, rMax));
                 const int g = int(((pixel & greenMask) >> gShift) * 255UL / qMax(1UL, gMax));
                 const int b = int(((pixel & blueMask) >> bShift) * 255UL / qMax(1UL, bMax));

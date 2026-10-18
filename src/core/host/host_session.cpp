@@ -10,21 +10,46 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QGuiApplication>
 #include <QImage>
+#include <QScreen>
 #include <QSocketNotifier>
 #include <QTimer>
 #include <QWidget>
 
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdio>
 
 namespace {
 
-void applyOverlayFlags(QWidget& widget)
+//! 全屏：无边框 + 绕过 WM + 不接收焦点（游戏始终持焦点，Live2D/动画不停）。
+Qt::WindowFlags fullscreenFlags()
 {
-    widget.setWindowFlags(Qt::Window | Qt::BypassWindowManagerHint | Qt::WindowStaysOnTopHint
-                          | Qt::WindowDoesNotAcceptFocus);
+    return Qt::Window | Qt::BypassWindowManagerHint | Qt::WindowStaysOnTopHint
+           | Qt::WindowDoesNotAcceptFocus;
+}
+
+//! 窗口化（GAP-002）：普通带边框、可拖拽、可缩放、允许获得焦点的置顶窗口。
+//! 不再带 BypassWindowManagerHint（那样没有边框也没有 WM 拖拽/缩放），
+//! 也不带 WindowDoesNotAcceptFocus（用户要拖窗口、点工具栏）。
+Qt::WindowFlags windowedFlags()
+{
+    return Qt::Window | Qt::WindowStaysOnTopHint | Qt::WindowTitleHint | Qt::WindowSystemMenuHint
+           | Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint;
+}
+
+QString describeFlags(const QWidget& widget)
+{
+    const Qt::WindowFlags flags = widget.windowFlags();
+    QStringList parts;
+    parts << ((flags & Qt::BypassWindowManagerHint) ? QStringLiteral("BypassWM")
+                                                    : QStringLiteral("WM管理"));
+    parts << ((flags & Qt::WindowDoesNotAcceptFocus) ? QStringLiteral("不接受焦点")
+                                                     : QStringLiteral("可获焦点"));
+    parts << ((flags & Qt::WindowStaysOnTopHint) ? QStringLiteral("置顶") : QStringLiteral("-"));
+    return parts.join(QLatin1Char('|'));
 }
 
 } // namespace
@@ -83,16 +108,30 @@ bool HostSession::start(const Setup& setup, QString* error)
     m_hotkeys->open();
     m_hotkeyError = m_hotkeys->lastError();
 
+    // ---- GAP-003：裁剪在捕获层生效（帧尺寸 = 窗口尺寸 - 四边）----
     m_targetId = setup.target;
-    m_view = new RenderView();
-    applyOverlayFlags(*m_view);
-    m_view->setGeometry(setup.overlayGeometry);
-    m_view->setWindowTitle(setup.title);
-    m_view->show();
-    m_overlayId = static_cast<unsigned long>(m_view->winId());
+    m_targetSize = setup.targetRect.size();
+    m_cropMargins = setup.cropMargins;
+    m_source->setCropMargins(m_cropMargins);
+    if (!m_cropMargins.isNull()) {
+        std::printf("[crop] 已启用裁剪 左=%d 上=%d 右=%d 下=%d -> 窗口 %dx%d 裁成 %dx%d"
+                    "（重建次数=%d）\n",
+                    m_cropMargins.left(), m_cropMargins.top(), m_cropMargins.right(),
+                    m_cropMargins.bottom(), m_targetSize.width(), m_targetSize.height(),
+                    qMax(1, m_targetSize.width() - m_cropMargins.left() - m_cropMargins.right()),
+                    qMax(1, m_targetSize.height() - m_cropMargins.top() - m_cropMargins.bottom()),
+                    m_source->stats().rebuilds);
+        std::fflush(stdout);
+    }
 
-    m_injector->restackAbove(m_overlayId);
-    m_injector->pressBelow();
+    // ---- GAP-002：窗口按模式创建（窗口化 = 普通带边框窗口）----
+    m_fullscreenGeometry = setup.overlayGeometry;
+    m_targetTitle = setup.targetTitle.isEmpty() ? setup.title : setup.targetTitle;
+    m_windowedScale = setup.windowedScale;
+    m_view = new RenderView();
+    m_view->gl()->setCropMargins(m_cropMargins);
+    applyDisplayMode(setup.windowed);
+
     m_keysGrabbed = m_injector->grabKeys();
     m_grabError = m_injector->takeError();
     m_injector->focusGame();
@@ -136,9 +175,22 @@ bool HostSession::start(const Setup& setup, QString* error)
                      });
     QObject::connect(widget, &RenderGLWidget::pointerButton, this,
                      [this](int button, bool pressed, const QPoint& point, unsigned int state) {
-                         if (m_injector) {
-                             m_injector->button(button, pressed, point, state);
+                         if (!m_injector) {
+                             return;
                          }
+                         if (qEnvironmentVariableIsSet("WS_INPUT_DEBUG")) {
+                             std::fprintf(stderr,
+                                          "[inject] button=%d pressed=%d gameLocal=(%d,%d) 模式=%s "
+                                          "内容区=%dx%d+%d+%d\n",
+                                          button, pressed ? 1 : 0, point.x(), point.y(),
+                                          m_windowed ? "窗口化" : "全屏",
+                                          gl() ? gl()->contentRect().width() : 0,
+                                          gl() ? gl()->contentRect().height() : 0,
+                                          gl() ? gl()->contentRect().x() : 0,
+                                          gl() ? gl()->contentRect().y() : 0);
+                             std::fflush(stderr);
+                         }
+                         m_injector->button(button, pressed, point, state);
                      });
     QObject::connect(widget, &RenderGLWidget::pointerWheel, this,
                      [this](int notches, bool up, const QPoint& point, unsigned int state) {
@@ -150,6 +202,20 @@ bool HostSession::start(const Setup& setup, QString* error)
                      [this](int phase, const QPoint& point) {
                          if (!m_touchEnabled || !m_injector) {
                              return;
+                         }
+                         if (qEnvironmentVariableIsSet("WS_INPUT_DEBUG")) {
+                             std::fprintf(stderr,
+                                          "[inject] touch phase=%d gameLocal=(%d,%d) 模式=%s "
+                                          "内容区=%dx%d+%d+%d 源画面(含裁剪)=%dx%d\n",
+                                          phase, point.x(), point.y(),
+                                          m_windowed ? "窗口化" : "全屏",
+                                          gl() ? gl()->contentRect().width() : 0,
+                                          gl() ? gl()->contentRect().height() : 0,
+                                          gl() ? gl()->contentRect().x() : 0,
+                                          gl() ? gl()->contentRect().y() : 0,
+                                          gl() ? gl()->sourceSize().width() : 0,
+                                          gl() ? gl()->sourceSize().height() : 0);
+                             std::fflush(stderr);
                          }
                          switch (phase) {
                          case 0:
@@ -167,6 +233,21 @@ bool HostSession::start(const Setup& setup, QString* error)
                      });
     QObject::connect(widget, &RenderGLWidget::screenshotRequested, this,
                      &HostSession::takeScreenshot);
+    // GAP-002：工具栏第五个按钮 = 全屏 <-> 窗口化
+    QObject::connect(widget, &RenderGLWidget::windowedToggleRequested, this,
+                     &HostSession::toggleDisplayMode);
+    // GAP-002 焦点策略：窗口化时本窗口可以获得焦点（拖窗/点工具栏），但指针只要进到画面区域，
+    // 就把键盘交还游戏（与全屏同一策略：Injector::focusGame 只在焦点不在游戏时才 XSetInputFocus）。
+    // 不在每次 motion 里做，避免 BUG-002 里的跟手性退化——只在跨入画面区域那一刻做一次。
+    QObject::connect(widget, &RenderGLWidget::pointerEnteredContent, this, [this] {
+        m_pointerInContent = true;
+        if (m_windowed && m_injector) {
+            m_injector->focusGame();
+        }
+    });
+    QObject::connect(widget, &RenderGLWidget::pointerLeftContent, this, [this] {
+        m_pointerInContent = false;
+    });
 
     QObject::connect(m_injector.get(), &Injector::escPressed, this, [this] {
         if (m_quitOnEscape) {
@@ -208,6 +289,154 @@ bool HostSession::start(const Setup& setup, QString* error)
     return true;
 }
 
+QSize HostSession::contentSourceSize() const
+{
+    if (m_source) {
+        const QSize cropped = m_source->croppedSize();
+        if (!cropped.isEmpty()) {
+            return cropped;
+        }
+    }
+    if (m_targetSize.isEmpty()) {
+        return QSize(1280, 720);
+    }
+    return QSize(qMax(1, m_targetSize.width() - m_cropMargins.left() - m_cropMargins.right()),
+                 qMax(1, m_targetSize.height() - m_cropMargins.top() - m_cropMargins.bottom()));
+}
+
+QSize HostSession::windowedContentSize() const
+{
+    // 抓帧尺寸是设备像素（X 窗口坐标），而 QWidget 的几何是 Qt 逻辑像素：
+    // HiDPI（devicePixelRatio=1.25 等）下必须先换算，否则窗口会比"源窗口 x 倍率"小一档。
+    QScreen* screen = QGuiApplication::primaryScreen();
+    const QRect avail = screen ? screen->availableGeometry() : QRect(0, 0, 1920, 1080);
+    const double dpr = screen ? qMax(1.0, screen->devicePixelRatio()) : 1.0;
+    const QSize sourceDevice = contentSourceSize();
+    const QSize source(qMax(1, int(std::lround(sourceDevice.width() / dpr))),
+                       qMax(1, int(std::lround(sourceDevice.height() / dpr))));
+    QSize want;
+    if (m_windowedScale > 0.0) {
+        want = QSize(qRound(source.width() * m_windowedScale),
+                     qRound(source.height() * m_windowedScale));
+    } else {
+        // auto：工作区 3/4 与 源尺寸 x4/3 两个盒子取面积较大者，再按源宽高比等比塞进这个盒子，
+        // 这样窗口比例与画面比例天然一致（不会出现"盒子比例 != 画面比例"的扭曲）。
+        const QSize byArea(qMax(1, avail.width() * 3 / 4), qMax(1, avail.height() * 3 / 4));
+        const QSize bySource(qRound(source.width() * 4.0 / 3.0),
+                             qRound(source.height() * 4.0 / 3.0));
+        const QSize box = (qint64(byArea.width()) * byArea.height()
+                           >= qint64(bySource.width()) * bySource.height())
+                              ? byArea
+                              : bySource;
+        const double k = qMin(double(box.width()) / source.width(),
+                              double(box.height()) / source.height());
+        want = QSize(qMax(1, int(std::lround(source.width() * k))),
+                     qMax(1, int(std::lround(source.height() * k))));
+        std::printf("[window] auto 倍率: 工作区 %dx%d -> 3/4 盒子 %dx%d, 源(逻辑) %dx%d -> x4/3 盒子 "
+                    "%dx%d, 取 %dx%d\n",
+                    avail.width(), avail.height(), byArea.width(), byArea.height(), source.width(),
+                    source.height(), bySource.width(), bySource.height(), box.width(), box.height());
+    }
+    std::printf("[window] 窗口化尺寸: 抓帧(设备像素)=%dx%d 逻辑=%.2f -> 源(逻辑)=%dx%d x 倍率=%s "
+                "-> %dx%d（工作区 %dx%d）\n",
+                sourceDevice.width(), sourceDevice.height(), dpr, source.width(), source.height(),
+                m_windowedScale > 0.0 ? QString::number(m_windowedScale, 'f', 2).toUtf8().constData()
+                                      : "auto",
+                want.width(), want.height(), avail.width(), avail.height());
+    // 夹到工作区内（等比缩放，不变形）
+    const double fit = qMin(1.0, qMin(double(avail.width()) / want.width(),
+                                      double(avail.height()) / want.height()));
+    if (fit < 1.0) {
+        want = QSize(qMax(1, int(std::lround(want.width() * fit))),
+                     qMax(1, int(std::lround(want.height() * fit))));
+    }
+    return want;
+}
+
+QRect HostSession::windowGeometry() const
+{
+    return m_view ? m_view->geometry() : QRect();
+}
+
+void HostSession::applyDisplayMode(bool windowed)
+{
+    if (!m_view) {
+        return;
+    }
+    m_windowed = windowed;
+
+    // 换窗口标志会重建原生窗口句柄（X11 上是新的 X 窗口），Qt 随之重建 GL 上下文；
+    // 捕获源（m_source）与效果链配置（m_chain）都不受影响，所以"切模式不重开捕获"成立。
+    m_view->setWindowFlags(windowed ? windowedFlags() : fullscreenFlags());
+    m_view->setWindowedMode(windowed);
+    if (RenderGLWidget* widget = m_view->gl()) {
+        widget->setWindowed(windowed);
+        widget->setCropMargins(m_cropMargins);
+    }
+
+    const QString baseTitle =
+        m_targetTitle.isEmpty() ? QStringLiteral("windowScaling") : m_targetTitle;
+    if (windowed) {
+        const QSize content = windowedContentSize();
+        m_view->setAspectConstraint(contentSourceSize());
+        const QRect avail = QGuiApplication::primaryScreen()
+                                ? QGuiApplication::primaryScreen()->availableGeometry()
+                                : QRect(0, 0, 1920, 1080);
+        const QPoint at(avail.x() + (avail.width() - content.width()) / 2,
+                        avail.y() + (avail.height() - content.height()) / 2);
+        m_view->setGeometry(QRect(at, content));
+        m_view->setWindowTitle(QStringLiteral("%1 - windowScaling").arg(baseTitle));
+    } else {
+        m_view->setAspectConstraint(QSize());
+        m_view->setGeometry(m_fullscreenGeometry);
+        m_view->setWindowTitle(baseTitle);
+    }
+    m_view->show();
+
+    // 句柄重建后 winId 变了：重投 _NET_WM_STATE_BELOW 与叠放顺序（复用既有 state_guard 路径）。
+    const unsigned long overlayId = static_cast<unsigned long>(m_view->winId());
+    m_overlayId = overlayId;
+    if (m_injector) {
+        // 句柄可能被重建：无论 id 是否变化都重投叠放顺序与 _NET_WM_STATE_BELOW，
+        // 保证游戏窗口始终在我们的窗口之下、且不会被翻上来。
+        m_injector->restackAbove(m_overlayId);
+        m_injector->pressBelow();
+        if (!windowed) {
+            m_injector->focusGame();
+        }
+    }
+
+    const QRect frame = m_view->frameGeometry();
+    std::printf("[window] 模式切换 -> %s 标题=\"%s\" 标志=%s 客户区=%dx%d 外框=%dx%d+%d+%d "
+                "宽高比约束=%dx%d 源画面(含裁剪)=%dx%d 倍率=%s overlay=0x%lx\n",
+                windowed ? "窗口化" : "全屏", m_view->windowTitle().toUtf8().constData(),
+                describeFlags(*m_view).toUtf8().constData(), m_view->width(), m_view->height(),
+                frame.width(), frame.height(), frame.x(), frame.y(),
+                m_view->aspectConstraint().width(), m_view->aspectConstraint().height(),
+                contentSourceSize().width(), contentSourceSize().height(),
+                m_windowedScale > 0.0 ? QString::number(m_windowedScale, 'f', 2).toUtf8().constData()
+                                      : "auto",
+                overlayId);
+    std::fflush(stdout);
+}
+
+void HostSession::toggleDisplayMode()
+{
+    setWindowed(!m_windowed);
+}
+
+void HostSession::setWindowed(bool on)
+{
+    if (!m_view || on == m_windowed) {
+        return;
+    }
+    std::printf("[window] 请求切换: %s -> %s\n", m_windowed ? "窗口化" : "全屏",
+                on ? "窗口化" : "全屏");
+    std::fflush(stdout);
+    applyDisplayMode(on);
+    emit displayModeChanged(on);
+}
+
 void HostSession::applyShortcuts(const ws::settings::Shortcuts& shortcuts)
 {
     if (!m_shortcuts) {
@@ -222,9 +451,15 @@ void HostSession::applyShortcuts(const ws::settings::Shortcuts& shortcuts)
                          });
         QObject::connect(m_shortcuts.get(), &ws::Shortcuts::scaleFullscreen, this,
                          [this] { stopFromShortcut(QStringLiteral("全屏放大/停止")); });
+        // GAP-002：窗口化热键不再当"停止"用：运行中在 全屏 <-> 窗口化 之间切换。
         QObject::connect(m_shortcuts.get(), &ws::Shortcuts::scaleWindowed, this, [this] {
-            std::fprintf(stderr, "ws: 窗口化放大尚未实现（GAP-002），热键暂按「停止」处理\n");
-            stopFromShortcut(QStringLiteral("窗口化放大（未实现，复用停止）"));
+            if (!m_view) {
+                return;
+            }
+            const bool toWindowed = !m_windowed;
+            std::printf("[hotkey] 窗口化热键 -> 切换到 %s\n", toWindowed ? "窗口化" : "全屏");
+            std::fflush(stdout);
+            setWindowed(toWindowed);
         });
         QObject::connect(m_shortcuts.get(), &ws::Shortcuts::toggleToolbar, this,
                          &HostSession::cycleToolbar);

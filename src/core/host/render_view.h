@@ -6,6 +6,7 @@
 
 #include <QElapsedTimer>
 #include <QImage>
+#include <QMargins>
 #include <QOpenGLWidget>
 #include <QPoint>
 #include <QPointF>
@@ -71,6 +72,18 @@ public:
     void setTouchEnabled(bool on) { m_touchEnabled = on; }
     bool touchEnabled() const { return m_touchEnabled; }
 
+    //! GAP-003：捕获裁剪边距。m_src 已经是裁剪后的帧尺寸，这里只用于把归一化坐标
+    //! 换回源窗口客户区（gameLocal = 裁剪偏移 + 归一化 x 裁剪后尺寸）。
+    void setCropMargins(const QMargins& margins);
+    QMargins cropMargins() const { return m_crop; }
+
+    //! GAP-002：窗口化呈现（内容区就是窗口客户区；全屏时=整屏）。
+    //! 只影响诊断输出与工具栏文案，呈现/映射算法相同（等比 Fit + 居中 + 黑边）。
+    void setWindowed(bool windowed);
+    bool windowed() const { return m_windowed; }
+    //! 画面落点（内容区/黑边以外的部分不参与注入，坐标会被 clamp 到边缘）。
+    QRect contentRect() const { return m_dest; }
+
     //! GAP-008：从最终渲染纹理读回一帧（glGetTexImage，非窗口 grab）；
     //! 纹理不可用时退回 grabFramebuffer()。要求 widget 已 show()。
     QImage takeOutputFrame();
@@ -114,6 +127,12 @@ signals:
     void pointerMoved(const QPoint& gameLocal, unsigned int state);
     void pointerButton(int button, bool pressed, const QPoint& gameLocal, unsigned int state);
     void pointerWheel(int notches, bool up, const QPoint& gameLocal, unsigned int state);
+    //! GAP-002：指针进入/离开画面区域（只在跨越边界时发一次）。
+    //! 窗口化模式用它把键盘焦点交还游戏，同时不在窗口获得焦点时自动抢回来。
+    void pointerEnteredContent();
+    void pointerLeftContent();
+    //! 工具栏第五个按钮：全屏 <-> 窗口化。
+    void windowedToggleRequested();
 
 protected:
     void initializeGL() override;
@@ -130,7 +149,14 @@ protected:
 
 private:
     //! None 是 X11 的宏，这里用 NoAction 避开。
-    enum class ToolbarAction { NoAction, Stop, ToggleScale, ToggleHud, Screenshot };
+    enum class ToolbarAction {
+        NoAction,
+        Stop,
+        ToggleScale,
+        ToggleHud,
+        Screenshot,
+        ToggleWindowed
+    };
 
     void buildProgram();
     void applyPendingChain();
@@ -221,6 +247,10 @@ private:
     bool m_toolbarPressConsumed = false;
     qint64 m_toolbarHideAtNs = -1;
 
+    QMargins m_crop;
+    bool m_windowed = false;
+    bool m_pointerInContent = false;
+
     bool m_checksPending = false;
     bool m_checksDone = false;
 
@@ -230,6 +260,9 @@ private:
 };
 
 //! 容器（保持 P0 的 ScalingView 形态：QWidget + 单个 GL 子控件）。
+//! GAP-002：窗口化时由它负责「窗口宽高比 = 源画面宽高比」——
+//! setSizeIncrement/baseSize 交给 WM 约束（KWin 会按增量吸附），
+//! resizeEvent 里再做一次整数像素级修正（WM 不支持的场合兜底）。
 class RenderView : public QWidget {
     Q_OBJECT
 public:
@@ -243,6 +276,31 @@ public:
     void setFrameRateLimit(bool enabled, int maxFps) { m_gl->setFrameRateLimit(enabled, maxFps); }
     void setToolbarState(ToolbarState state) { m_gl->setToolbarState(state); }
 
+    //! 窗口化：锁定窗口宽高比 = sourceSize（空 = 解除约束，回到全屏无边框）。
+    //! 每次窗口尺寸变化都会打印一行 [window] 实测几何（证据可复核）。
+    void setAspectConstraint(const QSize& sourceSize);
+    QSize aspectConstraint() const { return m_aspect; }
+    //! 只影响诊断输出（窗口化 vs 全屏）。
+    void setWindowedMode(bool windowed);
+    bool windowedMode() const { return m_windowed; }
+    //! 把 sizeIncrement/baseSize/minimumSize 应用到窗口（窗口句柄必须已存在）。
+    void applyWindowHints();
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+
 private:
+    void enforceAspect();
+    //! 把宽高比写进 WM_NORMAL_HINTS 的 PAspect（Qt 没暴露该 hint）。
+    void applyAspectHint();
+    void logGeometry(const char* reason);
+
     RenderGLWidget* m_gl = nullptr;
+    QSize m_aspect;
+    QSize m_lastGood;
+    bool m_windowed = false;
+    bool m_adjusting = false;
+    QElapsedTimer m_logClock;
+    qint64 m_lastLogNs = 0;
 };

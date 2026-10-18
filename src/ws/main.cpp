@@ -32,7 +32,9 @@ void usage()
         "用法: ws [选项]\n"
         "  不带参数                启动 Magpie 风格主窗口\n"
         "  --tray                 直接驻留托盘\n"
-        "  --scale                直接放大（配合 --window）\n"
+        "  --scale                直接放大（配合 --window，缺省全屏）\n"
+        "  --windowed             以窗口化模式放大（GAP-002；普通带边框可缩放窗口）\n"
+        "  --p1-selftest          GAP-002/003 自动化验收（窗口化几何 + 裁剪抓帧/映射）\n"
         "  --ui-smoke <目录>      把 5 个页面 grab() 存成 PNG 后退出（验收用）\n"
         "  --window <id|标题片段>   指定目标窗（缺省自动挑活动/面积最大的可用窗口）\n"
         "  --chain \"A,B\"          覆盖默认效果链（如 \"Bilinear,CAS/CAS\"）\n"
@@ -116,6 +118,17 @@ int main(int argc, char** argv)
         if (arg == QLatin1String("--scale")) {
             scaleNow = true;
             cliExplicit = true;
+            continue;
+        }
+        if (arg == QLatin1String("--windowed")) {
+            // GAP-002：--windowed 本身就是"放大"，因此不需要再给 --scale。
+            options.windowed = true;
+            scaleNow = true;
+            cliExplicit = true;
+            continue;
+        }
+        if (arg == QLatin1String("--p1-selftest")) {
+            options.p1Selftest = true;
             continue;
         }
         if (arg == QLatin1String("--tray")) {
@@ -207,7 +220,8 @@ int main(int argc, char** argv)
     // 只有 CLI 路径才读 legacy 配置：GUI 路径由 src/core/settings 独占 config.json，
     // 否则首次运行会被旧 schema 抢先写盘。
     ws::Config config;
-    const bool needLegacyConfig = options.dumpConfig || options.selftest || cliExplicit;
+    const bool needLegacyConfig =
+        options.dumpConfig || options.selftest || options.p1Selftest || cliExplicit;
     if (needLegacyConfig) {
         QString configError;
         ws::loadConfig(&config, &configError);
@@ -253,6 +267,9 @@ int main(int argc, char** argv)
     }
     if (options.selftest) {
         return ws::runSelftest(options, config);
+    }
+    if (options.p1Selftest) {
+        return ws::runP1Selftest(options, config);
     }
     if (cliExplicit || scaleNow) {
         return ws::runScaling(options, config);

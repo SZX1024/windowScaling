@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QImage>
+#include <QMargins>
 #include <QRect>
 #include <QSize>
 #include <QString>
@@ -47,6 +48,18 @@ public:
 
     void setDamageEnabled(bool on);
     void setFallbackIntervalMs(int ms);
+
+    //! GAP-003：源窗口子矩形抓取（左/上/右/下，单位像素，窗口客户区坐标）。
+    //! 裁剪后帧尺寸 = 窗口尺寸 - 四边；四边之和超过窗口时自动夹到至少 1px。
+    //! 实现方式：仍然 XShmGetImage 抓整帧，再把子矩形拷进 out。理由见 .cpp 里的注释
+    //! （pixmap/SHM 始终是整窗尺寸，窗口尺寸变化与裁剪变化互不干扰，不会出现 BadMatch）。
+    //! 改变裁剪会走一次既有重建路径（重命名 pixmap + 重建 SHM），并计入 stats.rebuilds。
+    void setCropMargins(const QMargins& margins);
+    QMargins cropMargins() const;
+    //! 裁剪后的帧尺寸；还没有帧时返回空。
+    QSize croppedSize() const;
+    //! 窗口（未裁剪）尺寸；还没有帧时返回空。
+    QSize windowSize() const;
 
     //! 有新帧时写入 out（QImage::Format_RGB32）并返回 true；无新帧返回 false。
     bool pollFrame(QImage* out);

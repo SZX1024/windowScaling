@@ -18,10 +18,15 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
+#include <QWindow>
+
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <numeric>
 
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 
 // Xlib 的 <X11/X.h> 把 Always 定义成宏，会撞上本文件的 ToolbarState::Always；本文件不用该宏。
 #ifdef Always
@@ -63,19 +68,21 @@ unsigned int xStateOf(Qt::MouseButtons buttons)
     return state;
 }
 
-//! 工具栏布局：条 + 四个按钮（停止 / 等比·整数 / HUD / 截图）。
+//! 工具栏布局：条 + 五个按钮（停止 / 等比·整数 / HUD / 截图 / 全屏·窗口）。
+constexpr int kToolbarButtons = 5;
+
 struct ToolbarLayout {
     QRect bar;
-    QRect buttons[4];
+    QRect buttons[kToolbarButtons];
 };
 
 ToolbarLayout toolbarLayoutFor(int viewWidth)
 {
     const int padding = 6;
     const int gap = 6;
-    const int widths[4] = {64, 100, 76, 64};
+    const int widths[kToolbarButtons] = {64, 100, 76, 64, 88};
     const int height = 34;
-    int total = padding * 2 + gap * 3;
+    int total = padding * 2 + gap * (kToolbarButtons - 1);
     for (int w : widths) {
         total += w;
     }
@@ -83,11 +90,18 @@ ToolbarLayout toolbarLayoutFor(int viewWidth)
     const int x = qMax(0, (viewWidth - total) / 2);
     layout.bar = QRect(x, 10, total, height);
     int cursor = layout.bar.left() + padding;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kToolbarButtons; ++i) {
         layout.buttons[i] = QRect(cursor, layout.bar.top() + (height - 24) / 2, widths[i], 24);
         cursor += widths[i] + gap;
     }
     return layout;
+}
+
+//! WM 宽高比提示专用连接（Qt 没有暴露 PAspect；X11 的 WM_NORMAL_HINTS 是系统原生做法）。
+Display* hintDisplay()
+{
+    static Display* display = XOpenDisplay(nullptr);
+    return display;
 }
 
 const char kFixedSizeEffect[] = R"(//!MAGPIE EFFECT
@@ -178,6 +192,25 @@ void RenderGLWidget::initializeGL()
     m_gl->glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     m_gl->glDisable(GL_DEPTH_TEST);
     m_gl->glDisable(GL_SCISSOR_TEST);
+
+    // GAP-002：全屏<->窗口化切换会重建原生窗口（窗口标志/边框变了），Qt 随之重建 GL 上下文
+    // 并再次调用 initializeGL。旧对象属于已经销毁的上下文，先按新上下文重来一遍。
+    delete m_program;
+    m_program = nullptr;
+    delete m_vao;
+    m_vao = nullptr;
+    delete m_vbo;
+    m_vbo = nullptr;
+    if (m_pipeline) {
+        m_pipeline->release();
+        m_pipeline.reset();
+    }
+    m_texture = 0;
+    m_textureWidth = 0;
+    m_textureHeight = 0;
+    m_lastTexture = 0;
+    m_outputSize = QSize();
+    m_chainDirty = true; // 上下文重建后效果链必须重新下发
 
     m_pipeline = std::make_unique<magpiefx::Pipeline>();
     m_pipeline->setCatalog(magpiefx::scanDefaultDirectories());
@@ -274,6 +307,29 @@ void RenderGLWidget::setHudVisible(bool on)
 {
     m_hud = on;
     m_forceRepaint = true;
+    update();
+}
+
+void RenderGLWidget::setCropMargins(const QMargins& margins)
+{
+    if (m_crop == margins) {
+        return;
+    }
+    m_crop = margins;
+    m_forceRepaint = true;
+    update();
+}
+
+void RenderGLWidget::setWindowed(bool windowed)
+{
+    if (m_windowed == windowed) {
+        return;
+    }
+    m_windowed = windowed;
+    m_forceRepaint = true;
+    std::printf("[render] 呈现模式=%s（映射基准=窗口客户区内容区）\n",
+                windowed ? "窗口化" : "全屏");
+    std::fflush(stdout);
     update();
 }
 
@@ -547,7 +603,10 @@ QPoint RenderGLWidget::mapToGame(const QPoint& local) const
     const double v = qBound(0.0, double(local.y() - m_dest.y()) / m_dest.height(), 1.0);
     const int gx = qBound(0, int(u * (m_src.width() - 1) + 0.5), m_src.width() - 1);
     const int gy = qBound(0, int(v * (m_src.height() - 1) + 0.5), m_src.height() - 1);
-    return QPoint(gx, gy);
+    // GAP-003：m_src 是裁剪后的帧尺寸，而注入坐标空间是源窗口客户区（Injector 会再加
+    // 窗口原点），所以 gameLocal = 裁剪偏移 + 归一化 x 裁剪后尺寸。黑边区已由上面两行
+    // clamp 到画面边缘，与全屏模式行为一致。
+    return QPoint(m_crop.left() + gx, m_crop.top() + gy);
 }
 
 void RenderGLWidget::presentQuad(unsigned int texture, const QRect& dest, int surfaceWidth,
@@ -659,6 +718,9 @@ RenderGLWidget::ToolbarAction RenderGLWidget::toolbarActionAt(const QPoint& pos)
     }
     if (layout.buttons[3].contains(pos)) {
         return ToolbarAction::Screenshot;
+    }
+    if (layout.buttons[4].contains(pos)) {
+        return ToolbarAction::ToggleWindowed;
     }
     return ToolbarAction::NoAction;
 }
@@ -794,16 +856,17 @@ void RenderGLWidget::paintToolbar(QPainter& painter)
     painter.setBrush(QColor(20, 20, 24, 210));
     painter.drawRoundedRect(layout.bar, 8, 8);
 
-    const QString labels[4] = {
+    const QString labels[kToolbarButtons] = {
         QStringLiteral("停止"),
         m_scaleMode == ScaleMode::Integer ? QStringLiteral("整数") : QStringLiteral("等比"),
         m_hud ? QStringLiteral("HUD 开") : QStringLiteral("HUD 关"),
         QStringLiteral("截图"),
+        m_windowed ? QStringLiteral("窗口化") : QStringLiteral("全屏"),
     };
     QFont font(QStringLiteral("Sans Serif"));
     font.setPixelSize(13);
     painter.setFont(font);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kToolbarButtons; ++i) {
         const bool hovered = layout.buttons[i].contains(m_pointerPos);
         painter.setBrush(hovered ? QColor(70, 110, 170, 230) : QColor(48, 48, 56, 230));
         painter.drawRoundedRect(layout.buttons[i], 6, 6);
@@ -829,12 +892,26 @@ void RenderGLWidget::mouseMoveEvent(QMouseEvent* event)
         update();
         return;
     }
+    // GAP-002：跨越「画面区域」边界时发一次事件，供宿主在窗口化模式下把键盘交还游戏。
+    const bool inContent = !m_dest.isEmpty() && m_dest.contains(pos);
+    if (inContent != m_pointerInContent) {
+        m_pointerInContent = inContent;
+        if (inContent) {
+            emit pointerEnteredContent();
+        } else {
+            emit pointerLeftContent();
+        }
+    }
     emit pointerMoved(mapToGame(pos), xStateOf(event->buttons()));
 }
 
 void RenderGLWidget::leaveEvent(QEvent* event)
 {
     m_pointerInside = false;
+    if (m_pointerInContent) {
+        m_pointerInContent = false;
+        emit pointerLeftContent();
+    }
     QOpenGLWidget::leaveEvent(event);
 }
 
@@ -871,6 +948,9 @@ void RenderGLWidget::mousePressEvent(QMouseEvent* event)
                 break;
             case ToolbarAction::Screenshot:
                 emit screenshotRequested();
+                break;
+            case ToolbarAction::ToggleWindowed:
+                emit windowedToggleRequested();
                 break;
             case ToolbarAction::NoAction:
                 break;
@@ -1207,6 +1287,7 @@ void RenderGLWidget::checkToolbar()
     const ToolbarAction scaleAction = toolbarActionAt(layout.buttons[1].center());
     const ToolbarAction hudAction = toolbarActionAt(layout.buttons[2].center());
     const ToolbarAction shotAction = toolbarActionAt(layout.buttons[3].center());
+    const ToolbarAction windowedAction = toolbarActionAt(layout.buttons[4].center());
     const bool outsideBar = toolbarActionAt(QPoint(4, 4)) == ToolbarAction::NoAction
                             && toolbarActionAt(QPoint(width() / 2, height() / 2))
                                    == ToolbarAction::NoAction;
@@ -1246,17 +1327,19 @@ void RenderGLWidget::checkToolbar()
                 offHidden ? "ok" : "FAIL", alwaysShown ? "ok" : "FAIL",
                 nearTopShown ? "ok" : "FAIL", stillShownAfterLeaving ? "ok" : "FAIL",
                 hiddenAfter2s ? "ok" : "FAIL");
-    std::printf("[toolbar] 按钮命中: 停止=%s 等比/整数=%s HUD=%s 截图=%s 条外被吃掉=%s | 绘制到 %s 非透明像素=%d\n",
+    std::printf("[toolbar] 按钮命中: 停止=%s 等比/整数=%s HUD=%s 截图=%s 全屏/窗口=%s 条外被吃掉=%s | 绘制到 %s 非透明像素=%d\n",
                 stopAction == ToolbarAction::Stop ? "ok" : "FAIL",
                 scaleAction == ToolbarAction::ToggleScale ? "ok" : "FAIL",
                 hudAction == ToolbarAction::ToggleHud ? "ok" : "FAIL",
                 shotAction == ToolbarAction::Screenshot ? "ok" : "FAIL",
+                windowedAction == ToolbarAction::ToggleWindowed ? "ok" : "FAIL",
                 outsideBar ? "ok" : "FAIL", path.toUtf8().constData(), lit);
     const bool pass = offHidden && alwaysShown && nearTopShown && stillShownAfterLeaving
                       && hiddenAfter2s && stopAction == ToolbarAction::Stop
                       && scaleAction == ToolbarAction::ToggleScale
                       && hudAction == ToolbarAction::ToggleHud
-                      && shotAction == ToolbarAction::Screenshot && outsideBar && lit > 0;
+                      && shotAction == ToolbarAction::Screenshot
+                      && windowedAction == ToolbarAction::ToggleWindowed && outsideBar && lit > 0;
     std::printf("[toolbar] GAP-009 工具栏三态与按钮: %s\n", pass ? "PASS" : "FAIL");
     std::fflush(stdout);
 }
@@ -1440,4 +1523,154 @@ RenderView::RenderView(QWidget* parent)
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(m_gl);
+    m_logClock.start();
+}
+
+void RenderView::setAspectConstraint(const QSize& sourceSize)
+{
+    m_aspect = sourceSize.isValid() ? sourceSize : QSize();
+    m_lastGood = QSize();
+    applyWindowHints();
+    applyAspectHint();
+    enforceAspect();
+}
+
+void RenderView::setWindowedMode(bool windowed)
+{
+    m_windowed = windowed;
+    if (m_gl) {
+        m_gl->setWindowed(windowed);
+    }
+}
+
+void RenderView::applyWindowHints()
+{
+    if (m_aspect.isEmpty()) {
+        setMinimumSize(1, 1);
+        setSizeIncrement(0, 0);
+        if (QWindow* window = windowHandle()) {
+            window->setSizeIncrement(QSize(0, 0));
+            window->setBaseSize(QSize(0, 0));
+        }
+        return;
+    }
+    setMinimumSize(320, 200);
+    // 把宽高比化成「增量」：WM 据此在拖拽时按比例吸附（baseSize=0 -> 尺寸是增量的整数倍）。
+    const int divisor = int(std::gcd(m_aspect.width(), m_aspect.height()));
+    const QSize increment(qMax(1, m_aspect.width() / divisor), qMax(1, m_aspect.height() / divisor));
+    setSizeIncrement(increment);
+    if (QWindow* window = windowHandle()) {
+        window->setSizeIncrement(increment);
+        window->setBaseSize(QSize(0, 0));
+    }
+}
+
+void RenderView::applyAspectHint()
+{
+    // Qt 只暴露 sizeIncrement，没有暴露 X11 的 PAspect。用户交互式拖拽窗口时，
+    // WM 直接按 min=max=宽高比 约束，比在 resizeEvent 里反复纠正更准（也不会抖）。
+    // 注意要先把 Qt 自己写的 hints 读出来再合并，否则会丢掉 sizeIncrement 等设置。
+    Display* display = hintDisplay();
+    const WId window = winId();
+    if (!display || window == 0) {
+        return;
+    }
+    XSizeHints hints{};
+    long supplied = 0;
+    if (!XGetWMNormalHints(display, window, &hints, &supplied)) {
+        hints = XSizeHints{};
+    }
+    if (m_aspect.isEmpty()) {
+        hints.flags &= ~PAspect;
+    } else {
+        hints.flags |= PAspect;
+        hints.min_aspect.x = m_aspect.width();
+        hints.min_aspect.y = m_aspect.height();
+        hints.max_aspect.x = m_aspect.width();
+        hints.max_aspect.y = m_aspect.height();
+    }
+    XSetWMNormalHints(display, window, &hints);
+    XFlush(display);
+}
+
+void RenderView::enforceAspect()
+{
+    if (m_aspect.isEmpty() || m_adjusting) {
+        return;
+    }
+    const int wid = width();
+    const int hei = height();
+    if (wid < 2 || hei < 2) {
+        return;
+    }
+    // 以「变化更大的一边」为准修正另一边：用户横向拖就以宽度定高，纵向拖就以高度定宽。
+    const QSize previous = m_lastGood.isValid() ? m_lastGood : QSize(wid, hei);
+    const int deltaW = qAbs(wid - previous.width());
+    const int deltaH = qAbs(hei - previous.height());
+    int fixedW = wid;
+    int fixedH = hei;
+    if (deltaH > deltaW) {
+        fixedW = qMax(2, int(std::lround(double(hei) * m_aspect.width() / m_aspect.height())));
+    } else {
+        fixedH = qMax(2, int(std::lround(double(wid) * m_aspect.height() / m_aspect.width())));
+    }
+    if (fixedW != wid || fixedH != hei) {
+        m_adjusting = true;
+        resize(fixedW, fixedH);
+        m_adjusting = false;
+        if (width() != fixedW || height() != fixedH) {
+            // WM 不接受（例如 KWin 的增量吸附落在别的尺寸）：以 WM 给的尺寸重新对齐一次。
+            m_adjusting = true;
+            resize(fixedW, fixedH);
+            m_adjusting = false;
+        }
+    }
+    m_lastGood = size();
+    logGeometry("resize");
+}
+
+void RenderView::logGeometry(const char* reason)
+{
+    const qint64 now = m_logClock.nsecsElapsed();
+    if (reason != nullptr && std::strcmp(reason, "resize") == 0 && now - m_lastLogNs < 120000000LL) {
+        return; // 拖拽期间 ConfigureNotify 很密集，限到 8Hz
+    }
+    m_lastLogNs = now;
+    const QRect frame = frameGeometry();
+    const QRect content = m_gl ? m_gl->contentRect() : QRect();
+    const double ratio = height() > 0 ? double(width()) / double(height()) : 0.0;
+    const double wantRatio =
+        m_aspect.isEmpty() ? 0.0 : double(m_aspect.width()) / double(m_aspect.height());
+    std::printf("[window] %s 客户区=%dx%d 外框=%dx%d+%d+%d 画面落点=%dx%d+%d+%d 宽高比=%.4f 期望=%.4f 偏差=%+.2f%% "
+                "约束=%s 模式=%s\n",
+                reason == nullptr ? "?" : reason, width(), height(), frame.width(), frame.height(),
+                frame.x(), frame.y(), content.width(), content.height(), content.x(), content.y(),
+                ratio, wantRatio,
+                wantRatio > 0.0 ? (ratio / wantRatio - 1.0) * 100.0 : 0.0,
+                m_aspect.isEmpty()
+                    ? "无"
+                    : (QStringLiteral("%1:%2").arg(m_aspect.width()).arg(m_aspect.height()).toUtf8()
+                           .constData()),
+                m_windowed ? "窗口化" : "全屏");
+    std::fflush(stdout);
+}
+
+void RenderView::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    if (m_aspect.isEmpty()) {
+        if (m_windowed) {
+            logGeometry("resize");
+        }
+        return;
+    }
+    enforceAspect();
+}
+
+void RenderView::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    applyWindowHints(); // 窗口句柄此时才存在，sizeIncrement/PAspect 要在这之后下发
+    applyAspectHint();
+    logGeometry("show");
 }

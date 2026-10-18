@@ -1,7 +1,7 @@
 #include "host_app.h"
 
-#include "alignment_names.h"
 #include "capture.h"
+#include "display_options.h"
 #include "host_session.h"
 #include "hotkeys.h"
 #include "injector.h"
@@ -31,6 +31,7 @@
 #include <X11/keysym.h>
 
 #include <atomic>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -425,7 +426,9 @@ int runScaling(const Options& options, const Config& config)
     const ws::settings::Profile& profile =
         ws::settings::profileFor(appSettings, identity.winClass, identity.processName);
     magpiefx::OutputAlignment alignment = magpiefx::OutputAlignment::Center;
-    if (!ws::outputAlignmentFromSetting(profile.outputAlignment, &alignment)) {
+    // GAP-005 的枚举根因已在 magpiefx::outputAlignmentFromName 内修好（两侧归一化），
+    // 宿主层不再做自己的字符串表（旧的 alignment_names.h 已删除）。
+    if (!magpiefx::outputAlignmentFromName(profile.outputAlignment, &alignment)) {
         alignment = magpiefx::OutputAlignment::Center;
         std::fprintf(stderr, "ws: 配置档「%s」的输出对齐 '%s' 无法识别，已回退 center\n",
                      profile.name.toUtf8().constData(),
@@ -451,6 +454,11 @@ int runScaling(const Options& options, const Config& config)
     setup.frameRateLimitEnabled = profile.frameRateLimitEnabled;
     setup.maxFrameRate = profile.maxFrameRate;
     setup.toolbarState = ToolbarState::AutoHide;
+    // GAP-002/003：CLI 与界面都从同一份配置档取初始倍率与裁剪边距。
+    setup.windowed = options.windowed;
+    setup.windowedScale = ws::windowedScaleFromProfile(profile);
+    setup.targetTitle = probeTitle;
+    setup.cropMargins = ws::cropMarginsFromProfile(profile);
 
     HostSession session;
     QString error;
@@ -477,6 +485,21 @@ int runScaling(const Options& options, const Config& config)
                     .constData());
     std::printf("overlay: %dx%d  Esc 退出 F1 HUD F2 模式 F3 等比/整数\n",
                 setup.overlayGeometry.width(), setup.overlayGeometry.height());
+    std::printf("window: 模式=%s 初始倍率=%s 裁剪=%s 标题=\"%s - windowScaling\"\n",
+                options.windowed ? "窗口化" : "全屏",
+                setup.windowedScale > 0.0
+                    ? QString::number(setup.windowedScale, 'f', 2).toUtf8().constData()
+                    : "auto",
+                setup.cropMargins.isNull()
+                    ? "关"
+                    : QStringLiteral("左%1 上%2 右%3 下%4")
+                          .arg(setup.cropMargins.left())
+                          .arg(setup.cropMargins.top())
+                          .arg(setup.cropMargins.right())
+                          .arg(setup.cropMargins.bottom())
+                          .toUtf8()
+                          .constData(),
+                probeTitle.toUtf8().constData());
     std::printf("config: 配置档=%s 对齐=%s 限帧=%s 触控=%s 截图目录=%s\n",
                 profile.name.toUtf8().constData(),
                 magpiefx::outputAlignmentName(alignment).toUtf8().constData(),
@@ -595,10 +618,15 @@ int runScaling(const Options& options, const Config& config)
     QTimer focus;
     focus.setInterval(500);
     QObject::connect(&focus, &QTimer::timeout, &focus, [&] {
-        if (session.injector()) {
-            session.injector()->focusGame();
-            session.injector()->drain();
+        if (!session.injector()) {
+            return;
         }
+        // GAP-002：窗口化时只有指针在画面区域内才把键盘交给游戏，
+        // 指针在标题栏/工具栏上时不要把焦点从本窗口抢走（用户正在拖窗口/点按钮）。
+        if (session.gameFocusWanted()) {
+            session.injector()->focusGame();
+        }
+        session.injector()->drain();
     });
     focus.start();
 
@@ -965,6 +993,395 @@ int runSelftest(const Options& options, const Config& config)
                 geometryRebuilt ? "ok" : "no", gateOk ? "ok" : "NO",
                 static_cast<unsigned long long>(frozenCaptures), modesWired ? "ok" : "no",
                 scaleWired ? "ok" : "no", vanishOk ? "yes" : "no");
+    std::fflush(stdout);
+    return pass ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// GAP-002 / GAP-003 自动化验收（--p1-selftest，ctest: windowed_crop）
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr int kP1Border = 40;
+constexpr QRgb kP1Interior = qRgb(90, 90, 90);
+
+//! 四边各 40px 纯色、内部统一灰的测试窗：裁剪 40px 后整帧应当只剩内部灰。
+class BorderedTarget : public QWidget {
+public:
+    BorderedTarget()
+    {
+        setWindowTitle(QStringLiteral("ws-selftest-bordered"));
+        resize(560, 400);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.fillRect(rect(), QColor(kP1Interior));
+        painter.fillRect(QRect(0, 0, width(), kP1Border), QColor(255, 0, 0));                     // 上=红
+        painter.fillRect(QRect(0, height() - kP1Border, width(), kP1Border), QColor(255, 255, 0)); // 下=黄
+        painter.fillRect(QRect(0, 0, kP1Border, height()), QColor(0, 255, 0));                     // 左=绿
+        painter.fillRect(QRect(width() - kP1Border, 0, kP1Border, height()), QColor(0, 0, 255));   // 右=蓝
+    }
+};
+
+QString rgbText(QRgb color)
+{
+    return QStringLiteral("(%1,%2,%3)").arg(qRed(color)).arg(qGreen(color)).arg(qBlue(color));
+}
+
+bool nearColor(QRgb got, QRgb want, int tolerance = 14)
+{
+    return qAbs(qRed(got) - qRed(want)) <= tolerance && qAbs(qGreen(got) - qGreen(want)) <= tolerance
+           && qAbs(qBlue(got) - qBlue(want)) <= tolerance;
+}
+
+//! 循环抓帧直到拿到一帧（或超时）；裁剪/尺寸变化后需要它把重建后的整帧捞上来。
+bool grabP1Frame(X11Source* source, QImage* out, int budgetMs = 3000)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < budgetMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        if (source->pollFrame(out)) {
+            return true;
+        }
+        QThread::msleep(5);
+    }
+    return false;
+}
+
+void pumpEvents(int rounds, int sleepMs = 5)
+{
+    for (int i = 0; i < rounds; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        QThread::msleep(sleepMs);
+    }
+}
+
+} // namespace
+
+int runP1Selftest(const Options& options, const Config& config)
+{
+    Q_UNUSED(options);
+    bool pass = true;
+    auto report = [&pass](bool ok, const char* what) {
+        std::printf("%s %s\n", ok ? "[ok]" : "[FAIL]", what);
+        std::fflush(stdout);
+        if (!ok) {
+            pass = false;
+        }
+    };
+
+    // ---- 九宫格解析（GAP-005 根因回归）----
+    {
+        static const char* kNames[9] = {"topLeft",      "topCenter",   "topRight",     "left",   "center",
+                                        "right",        "bottomLeft",  "bottomCenter", "bottomRight"};
+        bool allOk = true;
+        for (int i = 0; i < 9; ++i) {
+            magpiefx::OutputAlignment parsed = magpiefx::OutputAlignment::Center;
+            const bool ok = magpiefx::outputAlignmentFromName(QString::fromLatin1(kNames[i]), &parsed);
+            const bool match = ok && int(parsed) == i;
+            allOk = allOk && match;
+            std::printf("[align] %-13s -> %-2s %s%s\n", kNames[i], ok ? "ok" : "FAIL",
+                        ok ? magpiefx::outputAlignmentName(parsed).toUtf8().constData() : "(回退)",
+                        match ? "" : "  [不匹配]");
+        }
+        std::fflush(stdout);
+        report(allOk, "九宫格 9 个方向名全部解析成对应枚举");
+    }
+
+    BorderedTarget target;
+    target.move(80, 80);
+    target.show();
+    pumpEvents(60, 10);
+    const unsigned long targetId = static_cast<unsigned long>(target.winId());
+    const QRect targetFrame = target.frameGeometry();
+    const QRect targetRect(targetFrame.x(), targetFrame.y(), target.width(), target.height());
+    std::printf("[p1] 测试窗 0x%lx %dx%d+%d+%d 边框=%dpx\n", targetId, targetRect.width(),
+                targetRect.height(), targetRect.x(), targetRect.y(), kP1Border);
+    std::fflush(stdout);
+
+    HostSession::Setup setup;
+    setup.target = targetId;
+    setup.targetRect = targetRect;
+    setup.overlayGeometry = QGuiApplication::primaryScreen()->geometry();
+    setup.title = QStringLiteral("ws-p1-selftest");
+    setup.chain = config.chain;
+    setup.chainName = QStringLiteral("默认");
+    setup.modes = buildModeList(config);
+
+    // ---- 1) 裁剪：先无裁剪取证，再运行中开裁剪 ----
+    {
+        HostSession session;
+        QString error;
+        if (!session.start(setup, &error)) {
+            std::printf("[p1] 会话启动失败：%s\n", error.toUtf8().constData());
+            return 1;
+        }
+        X11Source* source = session.source();
+        RenderGLWidget* widget = session.gl();
+        QImage image;
+        const bool got = grabP1Frame(source, &image);
+        report(got && !image.isNull(), "无裁剪时有帧");
+        if (got) {
+            // 注意：抓帧/X 坐标都在设备像素空间（HiDPI 下 devicePixelRatio>1，Qt 逻辑尺寸会被放大）。
+            std::printf("[p1] 无裁剪: 抓帧=%dx%d 窗口=%dx%d（设备像素，Qt 逻辑尺寸 %dx%d）\n",
+                        image.width(), image.height(), source->windowSize().width(),
+                        source->windowSize().height(), target.width(), target.height());
+            widget->setFrame(image);
+            pumpEvents(10);
+            report(image.size() == source->windowSize(), "无裁剪时抓帧尺寸 = 窗口尺寸");
+            report(image.width() != 0 && image.height() != 0, "抓帧非空");
+            const QRgb top = image.pixel(image.width() / 2, 5);
+            const QRgb bottom = image.pixel(image.width() / 2, image.height() - 5);
+            const QRgb left = image.pixel(5, image.height() / 2);
+            const QRgb right = image.pixel(image.width() - 5, image.height() / 2);
+            std::printf("[p1] 无裁剪采样: 上%s 下%s 左%s 右%s\n", rgbText(top).toUtf8().constData(),
+                        rgbText(bottom).toUtf8().constData(), rgbText(left).toUtf8().constData(),
+                        rgbText(right).toUtf8().constData());
+            report(nearColor(top, qRgb(255, 0, 0)) && nearColor(bottom, qRgb(255, 255, 0))
+                       && nearColor(left, qRgb(0, 255, 0)) && nearColor(right, qRgb(0, 0, 255)),
+                   "无裁剪时四边可见彩色边框（裁剪前基线）");
+        }
+
+        // 裁剪边距与抓帧一样都在设备像素空间：目标窗画的是 40 逻辑像素边框，
+        // HiDPI 下 devicePixelRatio=1.25 -> 实际边框 50 设备像素，这里按同一尺度裁。
+        const int borderDevice = qMax(1, int(std::lround(kP1Border * target.devicePixelRatioF())));
+        std::printf("[p1] 裁剪边距=%d 设备像素（目标窗逻辑 40px，devicePixelRatio=%.2f）\n",
+                    borderDevice, target.devicePixelRatioF());
+        std::fflush(stdout);
+        const int rebuildsBefore = source->stats().rebuilds;
+        source->setCropMargins(QMargins(borderDevice, borderDevice, borderDevice, borderDevice));
+        widget->setCropMargins(QMargins(borderDevice, borderDevice, borderDevice, borderDevice));
+        const bool cropped = grabP1Frame(source, &image);
+        report(cropped, "裁剪后能抓到帧");
+        if (cropped) {
+            const QSize frameSize = image.size();
+            const QSize windowSize = source->windowSize();
+            const QSize expected(windowSize.width() - 2 * borderDevice,
+                                 windowSize.height() - 2 * borderDevice);
+            std::printf("[p1] 裁剪 40px: 抓帧=%dx%d 期望=%dx%d 窗口=%dx%d 重建=%d->%d\n",
+                        frameSize.width(), frameSize.height(), expected.width(), expected.height(),
+                        windowSize.width(), windowSize.height(), rebuildsBefore,
+                        source->stats().rebuilds);
+            widget->setFrame(image);
+            pumpEvents(10);
+            report(frameSize == expected, "裁剪后帧尺寸 = 窗口尺寸 - 四边");
+            report(source->stats().rebuilds > rebuildsBefore, "裁剪变化走了既有重建路径（rebuilds 增加）");
+
+            struct PointCase {
+                int x;
+                int y;
+                const char* label;
+            };
+            const PointCase points[9] = {{0, 0, "左上"},
+                                         {frameSize.width() - 1, 0, "右上"},
+                                         {0, frameSize.height() - 1, "左下"},
+                                         {frameSize.width() - 1, frameSize.height() - 1, "右下"},
+                                         {frameSize.width() / 2, frameSize.height() / 2, "中心"},
+                                         {frameSize.width() / 2, 0, "上中"},
+                                         {frameSize.width() / 2, frameSize.height() - 1, "下中"},
+                                         {0, frameSize.height() / 2, "左中"},
+                                         {frameSize.width() - 1, frameSize.height() / 2, "右中"}};
+            bool allInterior = true;
+            QString samples;
+            for (const PointCase& point : points) {
+                const QRgb color = image.pixel(point.x, point.y);
+                const bool ok = nearColor(color, kP1Interior);
+                allInterior = allInterior && ok;
+                samples += QStringLiteral("%1(%2,%3)=%4 ")
+                               .arg(QString::fromUtf8(point.label))
+                               .arg(point.x)
+                               .arg(point.y)
+                               .arg(rgbText(color));
+            }
+            std::printf("[p1] 裁剪后 9 点采样（期望全是内部灰 %s）: %s\n",
+                        rgbText(kP1Interior).toUtf8().constData(), samples.toUtf8().constData());
+            report(allInterior, "裁剪后画面只剩内部区域（彩色边框被裁掉）");
+        }
+
+        // ---- 映射：gameLocal = 裁剪偏移 + 归一化 x 裁剪后尺寸 ----
+        const QRect dest = widget->contentRect();
+        std::printf("[p1] 全屏落点(内容区)=%dx%d+%d+%d 源画面(裁剪后)=%dx%d\n", dest.width(),
+                    dest.height(), dest.x(), dest.y(), widget->sourceSize().width(),
+                    widget->sourceSize().height());
+        struct MapCase {
+            QPoint local;
+            QPoint expect;
+            const char* label;
+        };
+        // 期望值 = 裁剪偏移 + 归一化 x 裁剪后尺寸（与注入坐标空间一致，独立重算一遍）
+        const QSize croppedSize = widget->sourceSize();
+        auto expectGameLocal = [&](double u, double v) {
+            const int gx = qBound(0, int(u * (croppedSize.width() - 1) + 0.5), croppedSize.width() - 1);
+            const int gy = qBound(0, int(v * (croppedSize.height() - 1) + 0.5), croppedSize.height() - 1);
+            return QPoint(borderDevice + gx, borderDevice + gy);
+        };
+        const MapCase mapCases[4] = {
+            {dest.topLeft(), expectGameLocal(0.0, 0.0), "内容区左上"},
+            {dest.center(), expectGameLocal(0.5, 0.5), "内容区中心"},
+            {dest.bottomRight(), expectGameLocal(1.0, 1.0), "内容区右下"},
+            {QPoint(2, 2), expectGameLocal(0.0, 0.0), "黑边区(clamp)"}};
+        bool mapOk = true;
+        for (const MapCase& item : mapCases) {
+            const QPoint mapped = widget->mapToGame(item.local);
+            const bool ok = (mapped - item.expect).manhattanLength() <= 2;
+            mapOk = mapOk && ok;
+            std::printf("[p1] 映射 %-12s 控件(%d,%d) -> gameLocal=(%d,%d) 期望=(%d,%d) %s\n",
+                        item.label, item.local.x(), item.local.y(), mapped.x(), mapped.y(),
+                        item.expect.x(), item.expect.y(), ok ? "ok" : "FAIL");
+        }
+        report(mapOk, "裁剪偏移参与映射（gameLocal = 裁剪偏移 + 归一化 x 裁剪后尺寸）");
+
+        if (session.injector()) {
+            const QPoint gameLocal = widget->mapToGame(dest.center());
+            session.injector()->motion(gameLocal, 0);
+            pumpEvents(6);
+            const Injector::Stats injectorStats = session.injector()->stats();
+            std::printf("[p1] 注入示例: 控件中心 -> gameLocal=(%d,%d) -> 根坐标=(%d,%d) "
+                        "motion=%d dropped=%d\n",
+                        gameLocal.x(), gameLocal.y(), targetRect.x() + gameLocal.x(),
+                        targetRect.y() + gameLocal.y(), injectorStats.motion, injectorStats.dropped);
+            report(injectorStats.dropped == 0, "注入事件被目标窗口接收（dropped=0）");
+        }
+        session.stop();
+        pumpEvents(10);
+    }
+
+    // ---- 2) 窗口化：初始几何 / 拖拽缩放保持宽高比 / 切模式不重开捕获 ----
+    {
+        HostSession::Setup windowedSetup = setup;
+        windowedSetup.windowed = true;
+        windowedSetup.windowedScale = 1.5;
+        windowedSetup.targetTitle = QStringLiteral("ws-selftest-bordered");
+        windowedSetup.title = windowedSetup.targetTitle;
+
+        HostSession session;
+        QString error;
+        if (!session.start(windowedSetup, &error)) {
+            std::printf("[p1] 窗口化会话启动失败：%s\n", error.toUtf8().constData());
+            return 1;
+        }
+        X11Source* source = session.source();
+        RenderGLWidget* widget = session.gl();
+        QWidget* top = widget->window();
+        QImage image;
+        grabP1Frame(source, &image);
+        widget->setFrame(image);
+        pumpEvents(20);
+
+        const QRect geometry = session.windowGeometry();
+        const QRect frameGeometry = top->frameGeometry();
+        // 窗口几何是 Qt 逻辑像素，抓帧是 X 设备像素：期望值 = 抓帧尺寸 / devicePixelRatio x 倍率。
+        const QSize sourceDevice = session.source()->windowSize();
+        const double dpr = qMax(1.0, top->devicePixelRatioF());
+        const QSize sourceLogical(qRound(sourceDevice.width() / dpr),
+                                 qRound(sourceDevice.height() / dpr));
+        const double wantRatio = double(sourceDevice.width()) / qMax(1, sourceDevice.height());
+        const QSize expectedWindow(qRound(sourceLogical.width() * 1.5),
+                                   qRound(sourceLogical.height() * 1.5));
+        std::printf("[p1] 窗口化初始: 抓帧(设备)=%dx%d dpr=%.2f 源(逻辑)=%dx%d 客户区=%dx%d "
+                    "外框=%dx%d+%d+%d 期望=%dx%d 宽高比=%.4f 期望=%.4f\n",
+                    sourceDevice.width(), sourceDevice.height(), dpr, sourceLogical.width(),
+                    sourceLogical.height(),
+                    geometry.width(), geometry.height(), frameGeometry.width(), frameGeometry.height(),
+                    frameGeometry.x(), frameGeometry.y(), expectedWindow.width(),
+                    expectedWindow.height(),
+                    double(geometry.width()) / qMax(1, geometry.height()), wantRatio);
+        std::fflush(stdout);
+        report(geometry.size() == expectedWindow,
+               "窗口化初始尺寸 = 源尺寸 x 倍率 1.5");
+        report(session.displayMode() == HostSession::DisplayMode::Windowed, "会话处于窗口化模式");
+        report(widget->windowed(), "渲染层标记为窗口化");
+        report(!(top->windowFlags() & Qt::BypassWindowManagerHint),
+               "窗口化不再使用 BypassWindowManagerHint（有边框、可被 WM 拖拽/缩放）");
+        report(!(top->windowFlags() & Qt::WindowDoesNotAcceptFocus), "窗口化允许本窗口获得焦点");
+        report(top->windowTitle().endsWith(QStringLiteral("- windowScaling")),
+               "窗口化标题 = \"<源窗口标题> - windowScaling\"");
+        std::printf("[p1] 窗口化标题=%s 标志: Bypass=%s NoFocus=%s 置顶=%s\n",
+                    top->windowTitle().toUtf8().constData(),
+                    (top->windowFlags() & Qt::BypassWindowManagerHint) ? "yes" : "no",
+                    (top->windowFlags() & Qt::WindowDoesNotAcceptFocus) ? "yes" : "no",
+                    (top->windowFlags() & Qt::WindowStaysOnTopHint) ? "yes" : "no");
+        std::fflush(stdout);
+
+        struct SizeCase {
+            const char* label;
+            int width;
+            int height;
+        };
+        const SizeCase sizes[3] = {{"900x500", 900, 500}, {"1234x777", 1234, 777}, {"1500x900", 1500, 900}};
+        bool ratioOk = true;
+        for (const SizeCase& item : sizes) {
+            top->resize(item.width, item.height);
+            pumpEvents(30, 8);
+            const QSize actual = top->size();
+            const double ratio = double(actual.width()) / qMax(1, actual.height());
+            const double deviation = (ratio / wantRatio - 1.0) * 100.0;
+            const bool ok = qAbs(deviation) < 0.5;
+            ratioOk = ratioOk && ok;
+            std::printf("[p1] 拖拽缩放 %-9s -> 实际 %dx%d 宽高比=%.4f 期望=%.4f 偏差=%+.2f%% %s\n",
+                        item.label, actual.width(), actual.height(), ratio, wantRatio, deviation,
+                        ok ? "ok" : "FAIL");
+            std::fflush(stdout);
+        }
+        report(ratioOk, "三次不同尺寸下窗口宽高比保持 = 源画面宽高比");
+
+        X11Source* sourceBefore = session.source();
+        const quint64 capturesBefore = source->stats().captures;
+        const int rebuildsBefore = source->stats().rebuilds;
+        session.setWindowed(false);
+        pumpEvents(30);
+        std::printf("[p1] 切回全屏: 客户区=%dx%d 期望=%dx%d 重建=%d->%d\n",
+                    session.windowGeometry().width(), session.windowGeometry().height(),
+                    setup.overlayGeometry.width(), setup.overlayGeometry.height(), rebuildsBefore,
+                    source->stats().rebuilds);
+        report(session.source() == sourceBefore, "切模式后仍是同一个捕获源（没有重开捕获）");
+        report(session.windowGeometry().size() == setup.overlayGeometry.size(),
+               "切回全屏后几何恢复为整屏");
+        report(static_cast<bool>(top->windowFlags() & Qt::BypassWindowManagerHint),
+               "切回全屏后恢复 BypassWindowManagerHint");
+        QImage afterSwitch;
+        target.repaint(); // 目标窗静止时没有 damage，先造一次，证明捕获会话仍活着
+        pumpEvents(8);
+        grabP1Frame(source, &afterSwitch, 2000);
+        widget->setFrame(afterSwitch);
+        pumpEvents(10);
+        std::printf("[p1] 切换前后抓帧计数: %llu -> %llu（回 _NET_WM_STATE_BELOW 与叠放已重投）\n",
+                    static_cast<unsigned long long>(capturesBefore),
+                    static_cast<unsigned long long>(source->stats().captures));
+        report(source->stats().captures > capturesBefore, "切模式后仍在抓帧（捕获会话连续）");
+        report(source->stats().rebuilds == rebuildsBefore, "切模式没有触发捕获重建（rebuilds 不变）");
+
+        session.setWindowed(true);
+        pumpEvents(30);
+        std::printf("[p1] 再切窗口化: 客户区=%dx%d 期望=840x600\n", session.windowGeometry().width(),
+                    session.windowGeometry().height());
+        report(session.windowGeometry().size() == expectedWindow,
+               "再次窗口化的尺寸仍是源尺寸 x 初始倍率");
+
+        const QRect dest = widget->contentRect();
+        const QPoint gameLocal = widget->mapToGame(dest.center());
+        const QSize windowedSource = widget->sourceSize();
+        const int expectedX = int(0.5 * (windowedSource.width() - 1) + 0.5); // 无裁剪 -> 偏移 0
+        const int expectedY = int(0.5 * (windowedSource.height() - 1) + 0.5);
+        std::printf("[p1] 窗口化注入示例: 内容区=%dx%d+%d+%d 控件中心=(%d,%d) -> gameLocal=(%d,%d) "
+                    "期望=(%d,%d) 根坐标=(%d,%d)\n",
+                    dest.width(), dest.height(), dest.x(), dest.y(), dest.center().x(),
+                    dest.center().y(), gameLocal.x(), gameLocal.y(), expectedX, expectedY,
+                    targetRect.x() + gameLocal.x(), targetRect.y() + gameLocal.y());
+        std::fflush(stdout);
+        report(qAbs(gameLocal.x() - expectedX) <= 2 && qAbs(gameLocal.y() - expectedY) <= 2,
+               "窗口化注入坐标相对窗口内容区而不是屏幕");
+        session.stop();
+        pumpEvents(10);
+    }
+
+    target.hide();
+    pumpEvents(5);
+    std::printf("%s p1-selftest (GAP-002 窗口化 / GAP-003 裁剪)\n", pass ? "PASS" : "FAIL");
     std::fflush(stdout);
     return pass ? 0 : 1;
 }

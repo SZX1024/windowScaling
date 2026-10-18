@@ -186,3 +186,7 @@ add_test(NAME screenshot
     COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --screenshot-selftest ${CMAKE_BINARY_DIR}/test-screenshots)
 set_tests_properties(screenshot PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 120
     SKIP_RETURN_CODE 77)
+# GAP-002（窗口化几何/宽高比/切换不重开捕获）+ GAP-003（裁剪抓帧与映射）
+add_test(NAME windowed_crop COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --p1-selftest)
+set_tests_properties(windowed_crop PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 180
+    SKIP_RETURN_CODE 77)

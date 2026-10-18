@@ -1,7 +1,7 @@
 #include "scaling_controller.h"
 
 #include "core/capture/x11_source.h"
-#include "core/host/alignment_names.h"
+#include "core/host/display_options.h"
 #include "core/host/host_app.h"
 #include "core/host/host_session.h"
 #include "core/host/render_view.h"
@@ -108,7 +108,7 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
 
     // GAP-005：输出对齐（配置档字符串 -> 枚举，无法识别时居中并提示）。
     magpiefx::OutputAlignment alignment = magpiefx::OutputAlignment::Center;
-    if (!ws::outputAlignmentFromSetting(profile.outputAlignment, &alignment)) {
+    if (!magpiefx::outputAlignmentFromName(profile.outputAlignment, &alignment)) {
         alignment = magpiefx::OutputAlignment::Center;
         std::fprintf(stderr, "ws: 配置档「%s」的输出对齐 '%s' 无法识别，已回退 center\n",
                      profile.name.toUtf8().constData(),
@@ -134,6 +134,11 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     setup.frameRateLimitEnabled = profile.frameRateLimitEnabled;
     setup.maxFrameRate = profile.maxFrameRate;
     setup.toolbarState = ToolbarState::AutoHide;
+    // GAP-002/003：配置档 autoScale=windowed -> 直接窗口化启动；裁剪边距进捕获层。
+    setup.windowed = profile.autoScale == QLatin1String("windowed");
+    setup.windowedScale = ws::windowedScaleFromProfile(profile);
+    setup.targetTitle = title;
+    setup.cropMargins = ws::cropMarginsFromProfile(profile);
 
     auto session = std::make_unique<HostSession>();
     session->setQuitOnEscape(false);
@@ -161,8 +166,21 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
         // 工具栏「停止」按钮：只结束本次放大会话，不退出进程。
         connect(widget, &RenderGLWidget::stopRequested, this, &ScalingController::stop,
                 Qt::QueuedConnection);
-        std::printf("[ui] 配置档「%s」: 对齐=%s 限帧=%s 工具栏=AutoHide 触控=%s\n",
+        std::printf("[ui] 配置档「%s」: 呈现=%s 初始倍率=%s 裁剪=%s 对齐=%s 限帧=%s 工具栏=AutoHide 触控=%s\n",
                     profile.name.toUtf8().constData(),
+                    setup.windowed ? "窗口化" : "全屏",
+                    setup.windowedScale > 0.0
+                        ? QString::number(setup.windowedScale, 'f', 2).toUtf8().constData()
+                        : "auto",
+                    setup.cropMargins.isNull()
+                        ? "关"
+                        : QStringLiteral("左%1 上%2 右%3 下%4")
+                              .arg(setup.cropMargins.left())
+                              .arg(setup.cropMargins.top())
+                              .arg(setup.cropMargins.right())
+                              .arg(setup.cropMargins.bottom())
+                              .toUtf8()
+                              .constData(),
                     magpiefx::outputAlignmentName(alignment).toUtf8().constData(),
                     profile.frameRateLimitEnabled
                         ? QStringLiteral("%1 fps（配置 %2）").arg(qBound(10, profile.maxFrameRate, 1000)).arg(profile.maxFrameRate).toUtf8().constData()

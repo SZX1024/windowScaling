@@ -6,6 +6,7 @@
 #include "settings.h"
 #include "toolbar_state.h"
 
+#include <QMargins>
 #include <QObject>
 #include <QRect>
 #include <QString>
@@ -49,7 +50,18 @@ public:
         bool frameRateLimitEnabled = false;
         int maxFrameRate = 60;
         ToolbarState toolbarState = ToolbarState::AutoHide;
+        //! GAP-002：启动时是否直接进入窗口化（CLI --windowed / 配置档 autoScale=windowed）。
+        bool windowed = false;
+        //! 窗口化初始倍率；0 = auto（工作区 3/4 与源尺寸 4/3 取较大者，再夹进工作区）。
+        double windowedScale = 0.0;
+        //! 窗口标题前缀（窗口化标题 = "<源窗口标题> - windowScaling"）。
+        QString targetTitle;
+        //! GAP-003：捕获裁剪（左/上/右/下 px，源窗口客户区坐标）。
+        QMargins cropMargins;
     };
+
+    //! GAP-002：全屏（无边框覆盖）与窗口化（普通带边框可缩放窗口）两种呈现模式。
+    enum class DisplayMode { Fullscreen, Windowed };
 
     explicit HostSession(QObject* parent = nullptr);
     ~HostSession() override;
@@ -63,6 +75,17 @@ public:
     void closeOverlay();
 
     bool running() const { return m_running; }
+    DisplayMode displayMode() const { return m_windowed ? DisplayMode::Windowed : DisplayMode::Fullscreen; }
+    bool windowed() const { return m_windowed; }
+    //! 窗口化初始内容区尺寸（源画面（含裁剪）x 倍率；auto = 工作区 3/4 与源*4/3 取大者后夹进工作区）。
+    QSize windowedContentSize() const;
+    //! 最后一次应用于窗口的几何（自检/日志证据）。
+    QRect windowGeometry() const;
+    //! GAP-002 焦点策略：是否应当把键盘焦点交给游戏。
+    //! 全屏 -> 永远交给游戏（本窗不接受焦点）；窗口化 -> 只有指针在画面区域内才交给游戏，
+    //! 指针在标题栏/工具栏/边框上时把焦点留给本窗口（用户要拖窗口、点按钮）。
+    bool gameFocusWanted() const { return !m_windowed || m_pointerInContent; }
+    bool pointerInContent() const { return m_pointerInContent; }
     X11Source* source() { return m_source.get(); }
     Injector* injector() { return m_injector.get(); }
     RenderView* view() { return m_view; }
@@ -82,6 +105,9 @@ public:
 public slots:
     void cycleMode();
     void toggleScale();
+    //! GAP-002：运行中切换全屏 <-> 窗口化（同一个捕获会话与效果链，不重开捕获）。
+    void toggleDisplayMode();
+    void setWindowed(bool on);
     void toggleHud();
     //! GAP-009：Off -> Always -> AutoHide -> Off。
     void cycleToolbar();
@@ -103,12 +129,18 @@ signals:
     void screenshotSaved(const QString& path);
     void screenshotFailed(const QString& error);
     void toolbarStateChanged(const QString& state);
+    //! GAP-002：呈现模式变化（工具栏按钮 / 热键 / --windowed）。
+    void displayModeChanged(bool windowed);
 
 private slots:
     void checkTarget();
 
 private:
     void applyChain(const QVector<ws::ChainEntry>& chain, const QString& modeName);
+    //! 把窗口切换到指定模式（会重建原生窗口句柄，但**不动捕获源**）。
+    void applyDisplayMode(bool windowed);
+    //! 源画面尺寸（含裁剪）；还没有帧时用目标窗口矩形 - 裁剪估算。
+    QSize contentSourceSize() const;
     void stopFromShortcut(const QString& what);
     void writeActiveState();
     void clearActiveState();
@@ -137,6 +169,13 @@ private:
 
     unsigned long m_overlayId = 0;
     unsigned long m_targetId = 0;
+    QRect m_fullscreenGeometry;
+    QString m_targetTitle;
+    double m_windowedScale = 0.0;
+    bool m_windowed = false;
+    bool m_pointerInContent = false;
+    QMargins m_cropMargins;
+    QSize m_targetSize;
     bool m_running = false;
     bool m_stopped = false;
     bool m_quitOnEscape = true;
