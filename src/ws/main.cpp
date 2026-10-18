@@ -41,6 +41,8 @@ void usage()
         "  --input=auto|portal|synthetic  输入后端（缺省 auto：portal EIS 优先，失败回退合成事件）\n"
         "  --input-selftest       虚拟光标累积/热区/坐标映射/auto 回退（离线）\n"
         "  --eis-selftest         portal ConnectToEIS 端到端探测（会弹系统授权框，需点【允许】）\n"
+        "  --input-trace          每 30 次搬指针打印一行「期望/实测/残差」（验证点得准不准）\n"
+        "  --crash-selftest       故意 SIGSEGV：验证崩溃处理器只写标记并 _exit(139)（不碰 Xlib）\n"
         "  --ui-smoke <目录>      把 5 个页面 grab() 存成 PNG 后退出（验收用）\n"
         "  --window <id|标题片段>   指定目标窗（缺省自动挑活动/面积最大的可用窗口）\n"
         "  --chain \"A,B\"          覆盖默认效果链（如 \"Bilinear,CAS/CAS\"）\n"
@@ -144,6 +146,14 @@ int main(int argc, char** argv)
         }
         if (arg == QLatin1String("--input-selftest")) {
             options.inputSelftest = true;
+            continue;
+        }
+        if (arg == QLatin1String("--input-trace")) {
+            options.inputTrace = true;
+            continue;
+        }
+        if (arg == QLatin1String("--crash-selftest")) {
+            options.crashSelftest = true;
             continue;
         }
         if (arg.startsWith(QLatin1String("--input="))) {
@@ -325,6 +335,9 @@ int main(int argc, char** argv)
     }
     if (options.eisSelftest) {
         return ws::runEisSelftest();
+    }
+    if (options.crashSelftest) {
+        return ws::runCrashSelftest();
     }
     if (cliExplicit || scaleNow) {
         return ws::runScaling(options, config);

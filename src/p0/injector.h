@@ -80,6 +80,7 @@ private:
     unsigned long nowMs() const;
 
     _XDisplay *m_dpy = nullptr;
+    bool m_inDrain = false; //!< drain() 重入守卫：信号里可能被嵌套调进来（Esc -> quit -> stop）
     unsigned long m_root = 0;
     unsigned long m_target = 0;
     QRect m_gameRect;

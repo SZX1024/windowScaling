@@ -294,6 +294,7 @@ PortalInput::PortalInput(QObject *parent)
 
 PortalInput::~PortalInput()
 {
+    m_shuttingDown = true; // 析构里不允许再 emit failed（会重入宿主拆解）
     stop();
 }
 
@@ -333,7 +334,7 @@ void PortalInput::stopTimeout()
 
 void PortalInput::fail(const QString &reason)
 {
-    if (m_state == State::Failed) {
+    if (m_state == State::Failed || m_shuttingDown) {
         return;
     }
     stopTimeout();
@@ -384,6 +385,13 @@ void PortalInput::start(const QString &restoreToken)
 
 void PortalInput::stop()
 {
+    if (m_stopping) {
+        return; // 幂等 + 防重入：析构/宿主拆解/信号回调可能都走到这里
+    }
+    m_stopping = true;
+
+    // 顺序：定时器 -> D-Bus 订阅 -> libei（device_stop_emulating -> ei_unref）-> 状态。
+    // libei 拥有 setup_backend_fd 传入的 fd，ei_unref 会关掉它，因此这里**不能**再 close(fd)。
     stopTimeout();
     if (m_handshakeTimer) {
         m_handshakeTimer->stop();
@@ -399,8 +407,18 @@ void PortalInput::stop()
         m_listenPath.clear();
     }
     releaseLibei();
+    m_deviceCaps.clear();
+    m_resumedTicks = 0;
     m_step = Step::None;
     setState(State::Idle);
+    m_stopping = false;
+}
+
+void PortalInput::pumpOnce()
+{
+    if (m_ei) {
+        pumpLibei();
+    }
 }
 
 void PortalInput::requestCreateSession()
@@ -632,9 +650,14 @@ bool PortalInput::openLibei(int fd)
 void PortalInput::pumpLibei()
 {
     EiApi &lib = api();
-    if (!m_ei || !lib.loaded) {
-        return;
+    if (!m_ei || !lib.loaded || m_inPump) {
+        return; // 重入防护：标定里 pumpOnce() 会在 pumpLibei 栈内再次进来
     }
+    m_inPump = true;
+    struct PumpGuard {
+        bool *flag;
+        ~PumpGuard() { *flag = false; }
+    } guard{&m_inPump};
     lib.dispatch(static_cast<ei *>(m_ei), 0);
     ei_event *event = nullptr;
     while ((event = lib.get_event(static_cast<ei *>(m_ei))) != nullptr) {

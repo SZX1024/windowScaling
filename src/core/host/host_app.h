@@ -19,7 +19,9 @@ struct Options {
     bool windowed = false;   //!< --windowed（GAP-002：以窗口化模式启动；缺省全屏）
     bool p1Selftest = false;  //!< --p1-selftest（GAP-002/003 自动化验收）
     bool eisSelftest = false;   //!< --eis-selftest（portal EIS 端到端探测，需人点【允许】）
-    bool inputSelftest = false; //!< --input-selftest（虚拟光标累积/映射/回退，离线）
+    bool inputSelftest = false; //!< --input-selftest（虚拟光标累积/映射/回退/压力，离线）
+    bool inputTrace = false;   //!< --input-trace（每 30 次搬指针打一行「期望/实测/残差」）
+    bool crashSelftest = false; //!< --crash-selftest（故意 SIGSEGV，验证处理器不碰 Xlib）
     QString input;            //!< --input=auto|portal|synthetic
 
     QString window;      //!< --window <id|标题片段>
@@ -44,6 +46,9 @@ int runP1Selftest(const Options& options, const Config& config);
 int runInputSelftest(const Options& options);
 //! --eis-selftest：端到端，portal 会弹系统授权框，必须由人点【允许】；未获批准如实报未验证。
 int runEisSelftest();
+
+//! --crash-selftest：故意触发 SIGSEGV，验证崩溃处理器只写标记 + _exit(128+sig)（不碰 Xlib）。
+int runCrashSelftest();
 
 //! SIGINT/SIGTERM/SIGHUP/SIGQUIT -> 优雅退出；SIGSEGV/SIGABRT/SIGBUS/SIGFPE -> 崩溃兜底清理。
 void installSignalHandlers();

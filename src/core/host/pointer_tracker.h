@@ -61,10 +61,13 @@ public:
     //! 直接问 X，避免 Qt 逻辑坐标 / devicePixelRatio 的二次换算误差。
     QRect windowGeometry(unsigned long winId) const;
 
-    //! 用 EIS 注入两个已知逻辑点并读 XQueryPointer 反推「逻辑 -> 物理」缩放。
-    //! 返回 0 表示标定失败（调用方应回退到环境变量/1.0）。
+    //! 用 EIS 注入两个已知逻辑点、读 XQueryPointer 落点，在候选集合里选残差最小者
+    //! （候选集合见 ws::input::scaleCandidates：dpr / 1.0 / 1.25 / 1.5 / 2.0 / 物理宽/逻辑宽）。
+    //! 返回 0 表示所有候选都超出容差（调用方必须告警 + 在 HUD 标注，不可静默当 1.0）。
+    //! candidateCount 回填参与比较的候选数量。
     //! 要求 portal 已 Active 且指针当时位于 Xwayland 表面内（全屏覆盖窗）。
-    double calibrateScale(PortalInput *portal, double *residual = nullptr);
+    double calibrateScale(PortalInput *portal, double *residual = nullptr,
+                          int *candidateCount = nullptr);
 
 signals:
     void moved(const QPointF &screenPhysical);
@@ -73,6 +76,8 @@ signals:
 private:
     Zone zoneFor(const QPointF &pos) const;
     void updateZone();
+    //! 注入后等指针停稳：ei_dispatch + XSync + 2~5ms 轮询，最多 timeoutMs（标定不是"读一次"）。
+    bool pumpUntilPointerSettled(PortalInput *portal, int timeoutMs);
 
     _XDisplay *m_dpy = nullptr;
     unsigned long m_root = 0;

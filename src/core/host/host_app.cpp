@@ -11,6 +11,7 @@
 #include "parser.h"
 #include "profile_matcher.h"
 #include "settings.h"
+#include "state_guard.h"
 
 #include <QApplication>
 #include <QElapsedTimer>
@@ -31,6 +32,8 @@
 #include <X11/keysym.h>
 
 #include <atomic>
+#include <fcntl.h>
+
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -42,21 +45,62 @@ namespace ws {
 namespace {
 
 std::atomic<bool> g_quit{false};
-X11Source* g_emergencySource = nullptr;
 
 void handleQuitSignal(int)
 {
     g_quit.store(true);
 }
 
+//! 崩溃标记文件路径（installSignalHandlers 里算好；信号处理器只做 open/write/_exit）。
+char g_fatalLogPath[1024] = {0};
+
+//! 十进制写进 buf（信号上下文里不能用 snprintf）。
+int appendDecimal(char* buf, int offset, int value)
+{
+    char digits[12];
+    int count = 0;
+    if (value <= 0) {
+        digits[count++] = '0';
+    }
+    while (value > 0 && count < int(sizeof(digits))) {
+        digits[count++] = char('0' + value % 10);
+        value /= 10;
+    }
+    while (count > 0) {
+        buf[offset++] = digits[--count];
+    }
+    return offset;
+}
+
+//! 致命信号处理器：**只**写标记 + 退出，禁止任何 Xlib / Qt / malloc 调用。
+//!
+//! 历史崩溃（PID 292007 的 core）：这里调用 X11Source::emergencyRestore()，
+//! 它在信号上下文里走 XKeysymToKeycode -> _XkbReloadDpy，操作已被首次崩溃破坏的
+//! Xlib 全局 Display 状态，触发二次崩溃并掩盖真正的首崩栈。
+//! _NET_WM_STATE_BELOW 的清理改由下次启动的 cleanStaleActiveScaleState() 负责
+//! （崩溃时 active-scale.json 本来就会残留，正是它的判据）。
 void handleFatalSignal(int signalNumber)
 {
-    static std::atomic<bool> inHandler{false};
-    if (!inHandler.exchange(true) && g_emergencySource != nullptr) {
-        g_emergencySource->emergencyRestore();
+    char line[48];
+    int offset = 0;
+    const char prefix[] = "fatal signal=";
+    for (int i = 0; i < int(sizeof(prefix)) - 1; ++i) {
+        line[offset++] = prefix[i];
     }
-    std::signal(signalNumber, SIG_DFL);
-    std::raise(signalNumber);
+    offset = appendDecimal(line, offset, signalNumber);
+    line[offset++] = '\n';
+    // 一律先写 stderr（异步信号安全）：即使标记文件不可写，日志里也能看出是"我们的处理器跑的"。
+    const ssize_t ignoredStderr = ::write(STDERR_FILENO, line, size_t(offset));
+    (void)ignoredStderr;
+    if (g_fatalLogPath[0] != '\0') {
+        const int fd = ::open(g_fatalLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            const ssize_t ignored = ::write(fd, line, size_t(offset));
+            (void)ignored;
+            ::close(fd);
+        }
+    }
+    ::_exit(128 + signalNumber);
 }
 
 int g_xError = 0;
@@ -345,6 +389,12 @@ unsigned long pickTargetWindow(X11CaptureEngine& capture)
 
 void installSignalHandlers()
 {
+    // 崩溃标记路径先算好：信号处理器里不能再拼 QString。
+    const QByteArray fatalPath = ws::fatalCrashLogPath().toLocal8Bit();
+    const int fatalLength = qMin(int(sizeof(g_fatalLogPath)) - 1, int(fatalPath.size()));
+    std::memcpy(g_fatalLogPath, fatalPath.constData(), size_t(fatalLength));
+    g_fatalLogPath[fatalLength] = '\0';
+
     std::signal(SIGINT, handleQuitSignal);
     std::signal(SIGTERM, handleQuitSignal);
     std::signal(SIGHUP, handleQuitSignal);
@@ -362,7 +412,20 @@ bool quitRequested()
 
 void setEmergencySource(X11Source* source)
 {
-    g_emergencySource = source;
+    // 故意什么都不做，只保留调用点（src/ui/scaling_controller.cpp 仍在调用）。
+    // 崩溃处理器里**不允许**碰 Xlib：BELOW 的清理由下次启动的 cleanStaleActiveScaleState()
+    // 负责（崩溃时 active-scale.json 本来就会残留，这正是它的判据）。见 DEBT-002。
+    Q_UNUSED(source)
+}
+
+int runCrashSelftest()
+{
+    std::printf("[crash-selftest] 故意触发 SIGSEGV，验证崩溃处理器不再调用 Xlib\n");
+    std::printf("[crash-selftest] 期望：退出码 139，且日志里没有 _XkbReloadDpy / emergencyRestore\n");
+    std::printf("[crash-selftest] 崩溃标记文件：%s\n", ws::fatalCrashLogPath().toUtf8().constData());
+    std::fflush(stdout);
+    std::raise(SIGSEGV);
+    return 139; // 不可达：处理器里 _exit
 }
 
 int runList()
@@ -463,6 +526,7 @@ int runScaling(const Options& options, const Config& config)
     setup.inputBackend = options.input.trimmed().isEmpty() ? appSettings.inputBackend
                                                            : options.input.trimmed();
     setup.portalRestoreToken = appSettings.portalRestoreToken;
+    setup.inputTrace = options.inputTrace;
 
     HostSession session;
     QString error;
@@ -472,7 +536,6 @@ int runScaling(const Options& options, const Config& config)
     }
     session.source()->setDamageEnabled(!options.noDamage);
     session.gl()->setHudVisible(options.hud);
-    setEmergencySource(session.source());
 
     const X11Source::Stats initial = session.source()->stats();
     std::printf("capture: %s  热键: Esc/F1(注入器) F2/F3(独立抓取, err=%d)  BELOW=%s\n",
@@ -682,7 +745,6 @@ int runScaling(const Options& options, const Config& config)
     focus.stop();
     guard.stop();
 
-    setEmergencySource(nullptr);
     // aboutToQuit 会先拆掉 Injector，因此注入统计用每帧快照（finalInjector）。
     std::printf("[injector] motion=%d press=%d release=%d wheel=%d dropped=%d 重投=%d | "
                 "touch down/motion/up=%d/%d/%d skipped=%d\n",
@@ -740,7 +802,6 @@ int runSelftest(const Options& options, const Config& config)
     }
     session.source()->setDamageEnabled(!options.noDamage);
     session.gl()->setHudVisible(options.hud);
-    setEmergencySource(session.source());
 
     const QString gpuName = session.gl()->rendererName();
     std::printf("[selftest] 目标窗 0x%lx %dx%d  放大窗 %dx%d  gl=%s\n", targetId,
@@ -902,7 +963,6 @@ int runSelftest(const Options& options, const Config& config)
             widget ? widget->pipelineErrors() : QStringList{QStringLiteral("放大窗提前销毁")};
         const QString gpu = widget ? passesText(widget) : QString();
 
-        setEmergencySource(nullptr);
         session.stop();
 
         const bool overlayGone = !windowExists(overlayId);

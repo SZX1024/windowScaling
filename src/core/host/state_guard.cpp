@@ -114,6 +114,11 @@ QString activeScaleStatePath()
     return QDir(runtimeDirectory()).absoluteFilePath(QStringLiteral("active-scale.json"));
 }
 
+QString fatalCrashLogPath()
+{
+    return QDir(runtimeDirectory()).absoluteFilePath(QStringLiteral("fatal-crash.log"));
+}
+
 bool writeActiveScaleState(const ActiveScaleState& state, QString* error)
 {
     const QString path = activeScaleStatePath();

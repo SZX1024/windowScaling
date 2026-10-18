@@ -159,7 +159,17 @@ set_tests_properties(screenshot PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIME
 # GAP-002（窗口化几何/宽高比/切换不重开捕获）+ GAP-003（裁剪抓帧与映射）
 # 真实输入层：虚拟光标累积 / 工具栏热区 / 坐标映射 / --input=auto 回退决策（离线，不需要 DISPLAY）
 add_test(NAME input_mapping COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --input-selftest)
-set_tests_properties(input_mapping PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+# 离线自检不依赖桌面：offscreen 插件足够（没有 DISPLAY 时 XCB 插件会直接 abort）。
+set_tests_properties(input_mapping PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+# 崩溃处理器回归（DEBT-002）：故意 SIGSEGV，必须 128+11=139 退出，且不得二次崩溃
+# （信号处理器里禁止 Xlib 调用，否则会在 _XkbReloadDpy 里再崩一次、掩盖首崩栈）。
+add_test(NAME fatal_handler COMMAND sh -c
+    "QT_QPA_PLATFORM=offscreen '${CMAKE_SOURCE_DIR}/bin/ws' --crash-selftest \
+       >'${CMAKE_BINARY_DIR}/fatal-handler.log' 2>&1; rc=$?; cat '${CMAKE_BINARY_DIR}/fatal-handler.log'; \
+     test $rc -eq 139 && grep -q 'fatal signal=11' '${CMAKE_BINARY_DIR}/fatal-handler.log'")
+set_tests_properties(fatal_handler PROPERTIES TIMEOUT 30)
 
 add_test(NAME windowed_crop COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --p1-selftest)
 set_tests_properties(windowed_crop PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 180

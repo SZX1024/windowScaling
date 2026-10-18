@@ -2,9 +2,12 @@
 
 #include "portal_input.h"
 
-#include <QCoreApplication>
+#include "input_mapping.h"
+
 #include <QElapsedTimer>
+#include <QGuiApplication>
 #include <QLineF>
+#include <QScreen>
 
 #include <X11/Xlib.h>
 #include <X11/extensions/XInput2.h>
@@ -12,22 +15,18 @@
 #include <cstdio>
 
 namespace {
-void pump(Display *dpy, int ms)
+void sleepMs(int ms)
 {
-    QElapsedTimer clock;
-    clock.start();
-    while (clock.elapsed() < ms) {
-        while (dpy && XPending(dpy) > 0) {
-            XEvent event;
-            XNextEvent(dpy, &event);
-        }
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
-        struct timespec ts {
-            0, 2 * 1000 * 1000
-        };
-        nanosleep(&ts, nullptr);
-    }
+    struct timespec ts {
+        0, ms * 1000L * 1000L
+    };
+    nanosleep(&ts, nullptr);
 }
+
+//! 标定容差：物理像素。> 2px 说明这个候选不是缩放值。
+constexpr double kScaleTolerancePx = 2.0;
+//! 候选里最大可能缩放（决定探针点要往里收多少，保证期望落点仍在屏内）。
+constexpr double kMaxCandidate = 2.0;
 } // namespace
 
 PointerTracker::PointerTracker(QObject *parent)
@@ -271,46 +270,120 @@ QRect PointerTracker::windowGeometry(unsigned long winId) const
     return QRect(rootX, rootY, int(width), int(height));
 }
 
-double PointerTracker::calibrateScale(PortalInput *portal, double *residual)
+bool PointerTracker::pumpUntilPointerSettled(PortalInput *portal, int timeoutMs)
+{
+    if (!m_dpy) {
+        return false;
+    }
+    QElapsedTimer clock;
+    clock.start();
+    QPointF previous(-1, -1);
+    int stable = 0;
+    while (clock.elapsed() < timeoutMs) {
+        // ei_dispatch(0)：合成器側的确认/帧事件必须被派发，否则 EIS 缓冲区会堵住新的 motion。
+        // 这里**故意**不跑 Qt 事件循环：标定期间若派发 Qt 定时器/notifier，宿主可能被嵌套
+        // 拆掉（stop() -> m_portal.reset()），标定就会踩到已释放对象（DEBT-002 的同源重入）。
+        if (portal) {
+            portal->pumpOnce();
+        }
+        XSync(m_dpy, False);
+        while (XPending(m_dpy) > 0) { // 读掉自己的队列，避免 XI2 原始事件堆积
+            XEvent event;
+            XNextEvent(m_dpy, &event);
+        }
+        const QPointF now = queryPointer();
+        if (now.x() >= 0.0 && previous.x() >= 0.0 && qAbs(now.x() - previous.x()) < 1.0
+            && qAbs(now.y() - previous.y()) < 1.0) {
+            if (++stable >= 2) {
+                return true; // 连续两个采样不动 = 落点已稳定
+            }
+        } else {
+            stable = 0;
+        }
+        previous = now;
+        sleepMs(3);
+    }
+    return false;
+}
+
+double PointerTracker::calibrateScale(PortalInput *portal, double *residual, int *candidateCount)
 {
     if (residual) {
         *residual = 0.0;
     }
+    if (candidateCount) {
+        *candidateCount = 0;
+    }
     if (!m_dpy || !portal || !portal->isActive()) {
         return 0.0;
     }
-    // 两个已知逻辑点，读 X 侧落点反推 scale（探测文档 §4.4-3 的做法）。
-    const QPointF probes[2] = {QPointF(200.0, 200.0), QPointF(900.0, 700.0)};
-    QPointF landed[2];
-    for (int i = 0; i < 2; ++i) {
-        if (!portal->moveTo(probes[i].x(), probes[i].y())) {
+
+    // 候选集合：Qt 的 dpr、1.0/1.25/1.5/2.0、"物理宽/逻辑宽"。本机实测 dpr 会随会话在
+    // 1.25 与 2.00 之间变化，因此绝不能假定常量。
+    const QSize screen = m_screen.isEmpty() ? QSize(1920, 1080) : m_screen;
+    QScreen *qtScreen = QGuiApplication::primaryScreen();
+    const double dpr = qtScreen ? qMax(1.0, qtScreen->devicePixelRatio()) : 1.0;
+    const int logicalWidth = qtScreen ? qtScreen->geometry().width() : 0;
+    const QVector<double> candidates =
+        ws::input::scaleCandidates(dpr, screen.width(), logicalWidth);
+    if (candidateCount) {
+        *candidateCount = candidates.size();
+    }
+    std::fprintf(stderr,
+                 "[input] EIS 标定开始：物理屏 %dx%d，Qt 逻辑宽 %d，dpr=%.2f，候选 %d 个\n",
+                 screen.width(), screen.height(), logicalWidth, dpr, int(candidates.size()));
+    std::fflush(stderr);
+
+    // 两个探针点（逻辑坐标）。除以 kMaxCandidate 保证候选里最大的缩放也落在屏内。
+    const QPointF probes[2] = {
+        QPointF(screen.width() * 0.20 / kMaxCandidate, screen.height() * 0.20 / kMaxCandidate),
+        QPointF(screen.width() * 0.72 / kMaxCandidate, screen.height() * 0.72 / kMaxCandidate)};
+    QVector<ws::input::ScaleSample> samples;
+    for (const QPointF &probe : probes) {
+        if (!portal->moveTo(probe.x(), probe.y())) {
+            std::fprintf(stderr, "[input] 标定失败：moveTo(%.0f,%.0f) 返回失败（设备未 emulating？）\n",
+                         probe.x(), probe.y());
             return 0.0;
         }
-        pump(m_dpy, 90);
-        landed[i] = queryPointer();
-        if (landed[i].x() < 0) {
+        if (!pumpUntilPointerSettled(portal, 200)) {
+            std::fprintf(stderr,
+                         "[input] 标定失败：注入逻辑点 (%.0f,%.0f) 后 200ms 内指针未停稳"
+                         "（XQueryPointer 读不到落点）\n",
+                         probe.x(), probe.y());
             return 0.0;
         }
+        const QPointF landed = queryPointer();
+        if (landed.x() < 0.0) {
+            std::fprintf(stderr, "[input] 标定失败：XQueryPointer 返回不可用坐标\n");
+            return 0.0;
+        }
+        ws::input::ScaleSample sample;
+        sample.logical = probe;
+        sample.physical = landed;
+        samples.append(sample);
+        std::fprintf(stderr, "[input] 标定读数：注入逻辑 (%.0f,%.0f) -> 实测物理 (%.0f,%.0f)\n",
+                     probe.x(), probe.y(), landed.x(), landed.y());
     }
-    const QPointF deltaPhysical = landed[1] - landed[0];
-    const QPointF deltaLogical = probes[1] - probes[0];
-    if (qAbs(deltaLogical.x()) < 1.0 || qAbs(deltaLogical.y()) < 1.0) {
-        return 0.0;
+
+    const ws::input::ScaleChoice choice =
+        ws::input::selectScale(candidates, samples, kScaleTolerancePx);
+    // 每个候选都打一行"期望/实际/残差"，失败时用户能看到到底差多少（不是"静默按 1.0"）。
+    const ws::input::ScaleSample &far = samples.last();
+    for (int i = 0; i < candidates.size(); ++i) {
+        const double candidate = candidates.at(i);
+        const QPointF expected = ws::input::logicalToPhysical(far.logical, candidate);
+        const double worst = ws::input::scaleResidual(samples, candidate);
+        const bool chosen = choice.scale > 0.0 && qAbs(candidate - choice.scale) < 1e-9;
+        std::fprintf(stderr,
+                     "[input] 标定候选[%d/%d] scale=%.4f 期望=(%.0f,%.0f) 实际=(%.0f,%.0f) "
+                     "残差=%.2f px%s\n",
+                     i + 1, int(candidates.size()), candidate, expected.x(), expected.y(),
+                     far.physical.x(), far.physical.y(), worst, chosen ? "  <- 选中" : "");
     }
-    const double scaleX = deltaPhysical.x() / deltaLogical.x();
-    const double scaleY = deltaPhysical.y() / deltaLogical.y();
-    if (scaleX < 0.25 || scaleX > 4.0 || scaleY < 0.25 || scaleY > 4.0) {
-        return 0.0;
-    }
-    if (qAbs(scaleX - scaleY) > 0.02 * qMax(scaleX, scaleY)) {
-        return 0.0; // 两轴不一致说明读数不可信
-    }
-    const double scale = (scaleX + scaleY) * 0.5;
+    std::fflush(stderr);
+
     if (residual) {
-        // 以第二点为基准的残差（像素）。
-        const QPointF predicted = landed[0] + QPointF(deltaLogical.x() * scale,
-                                                      deltaLogical.y() * scale);
-        *residual = QLineF(predicted, landed[1]).length();
+        *residual = choice.residual;
     }
-    return scale;
+    return choice.scale; // 0 = 全部候选都超容差
 }

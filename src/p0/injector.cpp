@@ -1,6 +1,7 @@
 #include "injector.h"
 
 #include <QCoreApplication>
+#include <QPointer>
 #include <QStringList>
 
 #include <X11/Xlib.h>
@@ -100,13 +101,28 @@ void Injector::close()
     if (!m_dpy) {
         return;
     }
+    // 撤 BELOW 必须在 Display 还有效时做（releaseBelow 只用成员）。
     releaseBelow();
-    XUngrabKey(m_dpy, m_escKey, AnyModifier, m_root);
-    XUngrabKey(m_dpy, m_f1Key, AnyModifier, m_root);
-    XUngrabPointer(m_dpy, CurrentTime);
-    XSync(m_dpy, False);
-    XCloseDisplay(m_dpy);
+
+    // 先把成员置空再 XCloseDisplay：任何在关闭过程中被派发进来的回调
+    // （notifier / 定时器 / 嵌套 quit）看到的都是「已关闭」，不会对悬空 Display 调 XPending。
+    Display *const dpy = m_dpy;
     m_dpy = nullptr;
+    const unsigned long root = m_root;
+    const unsigned char escKey = m_escKey;
+    const unsigned char f1Key = m_f1Key;
+
+    if (escKey) {
+        XUngrabKey(dpy, escKey, AnyModifier, root);
+    }
+    if (f1Key) {
+        XUngrabKey(dpy, f1Key, AnyModifier, root);
+    }
+    XUngrabPointer(dpy, CurrentTime);
+    XSync(dpy, False);
+    XCloseDisplay(dpy);
+
+    m_root = 0;
     m_target = 0;
     m_escKey = 0;
     m_f1Key = 0;
@@ -142,12 +158,18 @@ int Injector::takeError()
 
 void Injector::drain()
 {
-    if (!m_dpy) {
+    if (!m_dpy || m_inDrain) {
         return;
     }
-    while (XPending(m_dpy) > 0) {
+    // 缓存句柄：emit 出去的槽可能在同一次调用里把本对象 close() 甚至析构
+    // （历史崩溃 PID 292007：emit escPressed -> quit -> aboutToQuit -> stop() -> close()，
+    //  回到这里再 XPending(this->m_dpy) 就打在已释放的 Display 上）。
+    Display *const dpy = m_dpy;
+    QPointer<Injector> self(this); // 槽里若把本对象析构了，这里立刻变 null
+    m_inDrain = true;
+    while (!self.isNull() && m_dpy == dpy && XPending(dpy) > 0) {
         XEvent ev;
-        XNextEvent(m_dpy, &ev);
+        XNextEvent(dpy, &ev);
         if (ev.type != KeyPress) {
             continue;
         }
@@ -157,6 +179,9 @@ void Injector::drain()
             m_keyGuard.restart();
             emit hudToggleRequested();
         }
+    }
+    if (!self.isNull()) {
+        m_inDrain = false;
     }
 }
 

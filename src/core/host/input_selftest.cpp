@@ -96,7 +96,8 @@ protected:
 int ws::runInputSelftest(const Options &options)
 {
     Q_UNUSED(options)
-    std::printf("=== ws --input-selftest（虚拟光标累积 / 热区 / 坐标映射 / auto 回退）===\n");
+    std::printf("=== ws --input-selftest（虚拟光标累积 / 热区 / 坐标映射 / auto 回退 / "
+                "标定选优 / 50 次 start-stop 压力 / trace 格式）===\n");
     g_failures = 0;
 
     // ---- 1. 虚拟光标：一串 raw delta 的累积与夹取 ----
@@ -219,6 +220,123 @@ int ws::runInputSelftest(const Options &options)
     const ws::input::Resolution success =
         ws::input::resolveBackend(QStringLiteral("auto"), true, QString());
     check(success.backend == ws::input::Backend::Portal, "portal 成功时 auto 选择 portal");
+
+
+    // ---- 5. EIS 缩放标定：候选集合 + 残差选优（假读数注入，不需要 portal）----
+    std::printf("\n[5] EIS 缩放标定选优（假读数注入；物理屏 2560x1440，Qt 逻辑宽 2048，dpr=2.00）\n");
+    {
+        const QVector<double> candidates = ws::input::scaleCandidates(2.0, 2560, 2048);
+        QStringList shown;
+        for (const double candidate : candidates) {
+            shown << QString::number(candidate, 'f', 4);
+        }
+        std::printf("  候选集合 = [%s]\n", shown.join(QStringLiteral(", ")).toUtf8().constData());
+        check(candidates.contains(1.0) && candidates.contains(1.25) && candidates.contains(1.5)
+                  && candidates.contains(2.0),
+              "候选集合含 dpr/1.0/1.25/1.5/2.0/物理-逻辑（本机 dpr=2.0 时 2560/2048=1.25 去重）");
+        check(candidates.size() == 4,
+              "候选去重：2.0/1.0/1.25/1.5，物理-逻辑 1.25 与 dpr 2.0 各自去重 -> 4 个");
+
+        struct FakeCase {
+            const char *name;
+            double trueScale;
+            QPointF jitter;
+            double expectScale;
+            bool expectOk;
+        };
+        const FakeCase fakeCases[] = {
+            {"真值 1.25（+1px 读数噪声）", 1.25, QPointF(1, -1), 1.25, true},
+            {"真值 2.00", 2.00, QPointF(), 2.00, true},
+            {"真值 1.00", 1.00, QPointF(), 1.00, true},
+            {"真值 1.50", 1.50, QPointF(), 1.50, true},
+            {"真值 1.333（不在候选集合）", 1.3333, QPointF(), 0.0, false},
+        };
+        const QPointF probes[2] = {QPointF(256, 144), QPointF(921, 518)};
+        bool firstCase = true;
+        for (const FakeCase &item : fakeCases) {
+            QVector<ws::input::ScaleSample> samples;
+            for (const QPointF &probe : probes) {
+                ws::input::ScaleSample sample;
+                sample.logical = probe;
+                sample.physical = ws::input::logicalToPhysical(probe, item.trueScale) + item.jitter;
+                samples.append(sample);
+            }
+            const ws::input::ScaleChoice choice = ws::input::selectScale(candidates, samples, 2.0);
+            const bool ok = item.expectOk
+                                ? (qAbs(choice.scale - item.expectScale) < 1e-6 && choice.residual <= 2.0)
+                                : (choice.scale == 0.0);
+            std::printf("  [%s] %s -> 选中 %.4f（残差 %.2f px）\n", ok ? "PASS" : "FAIL", item.name,
+                        choice.scale, choice.residual);
+            if (!ok) {
+                ++g_failures;
+            }
+            if (firstCase) {
+                // 与真机日志同格式：每个候选的"期望/实际/残差"（真机由 PointerTracker 打印）。
+                firstCase = false;
+                const ws::input::ScaleSample &far = samples.last();
+                for (int i = 0; i < candidates.size(); ++i) {
+                    const QPointF expected =
+                        ws::input::logicalToPhysical(far.logical, candidates.at(i));
+                    std::printf(
+                        "    [input] 标定候选[%d/%d] scale=%.4f 期望=(%.0f,%.0f) 实际=(%.0f,%.0f) "
+                        "残差=%.2f px%s\n",
+                        i + 1, int(candidates.size()), candidates.at(i), expected.x(),
+                        expected.y(),
+                        far.physical.x(), far.physical.y(),
+                        ws::input::scaleResidual(samples, candidates.at(i)),
+                        qAbs(candidates.at(i) - choice.scale) < 1e-9 ? "  <- 选中" : "");
+                }
+            }
+        }
+    }
+
+    // ---- 6. PortalInput 反复 start/stop：50 次析构不崩（不需要 portal 授权）----
+    std::printf("\n[6] PortalInput 反复 start/stop（失败路径压力，不连 portal）\n");
+    {
+        qputenv("WS_PORTAL_FORCE_FAIL", "1");
+        bool neverActive = true;
+        for (int i = 0; i < 50; ++i) {
+            PortalInput portal;
+            portal.start(QString());
+            if (i % 10 == 0) {
+                pump(1); // 让 singleShot(0) 的失败回调真的跑一次
+            }
+            portal.stop();
+            portal.stop(); // 幂等：重复 stop 不能崩
+            neverActive = neverActive && !portal.isActive();
+        }
+        // 第二条路径：start 之后**不** stop，直接析构（析构里必须自己收敛）。
+        for (int i = 0; i < 50; ++i) {
+            PortalInput portal;
+            portal.start(QString());
+            if (i % 20 == 0) {
+                pump(1);
+            }
+        }
+        qunsetenv("WS_PORTAL_FORCE_FAIL");
+        check(neverActive, "50 次 start/stop + 50 次 start/析构 全部走失败路径且从未伪报 Active");
+        std::printf("  压力用例完成：100 次生命周期，进程仍存活\n");
+    }
+
+    // ---- 7. --input-trace 行格式（合成数据，与真机输出同一实现）----
+    std::printf("\n[7] --input-trace 行格式（合成数据；真机每 30 次搬指针打一行）\n");
+    {
+        const QString gameLine = ws::input::formatPointerTrace(
+            QPointF(939, 964), false, QPoint(178, 193), QPointF(751.2, 771.2), QPointF(938, 963), 1.25);
+        std::printf("  %s\n", gameLine.toUtf8().constData());
+        check(gameLine.contains(QStringLiteral("虚拟光标=(939,964)"))
+                  && gameLine.contains(QStringLiteral("模式=game"))
+                  && gameLine.contains(QStringLiteral("gameLocal=(178,193)"))
+                  && gameLine.contains(QStringLiteral("残差=(-1,-1)")),
+              "trace 行含 虚拟光标/模式/gameLocal/EIS目标/残差");
+        const QString toolbarLine = ws::input::formatPointerTrace(
+            QPointF(1000, 20), true, QPoint(), QPointF(800, 16), QPointF(-1, -1), 1.25);
+        std::printf("  %s\n", toolbarLine.toUtf8().constData());
+        check(toolbarLine.contains(QStringLiteral("模式=toolbar"))
+                  && toolbarLine.contains(QStringLiteral("gameLocal=-"))
+                  && toolbarLine.contains(QStringLiteral("(不可读)")),
+              "工具栏模式 gameLocal=-；指针读不到时明确写 (不可读)");
+    }
 
     std::printf("\n%s input-selftest（%d 项失败）\n", g_failures ? "FAIL" : "PASS", g_failures);
     std::fflush(stdout);

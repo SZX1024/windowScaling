@@ -66,6 +66,8 @@ public:
         QString inputBackend = QStringLiteral("synthetic");
         //! 上次保存的 portal restore_token（带上以争取免弹窗）。
         QString portalRestoreToken;
+        //! --input-trace：每 30 次搬指针打一行「期望/实测/残差」（用户验收"点得准不准"的依据）。
+        bool inputTrace = false;
     };
 
     //! GAP-002：全屏（无边框覆盖）与窗口化（普通带边框可缩放窗口）两种呈现模式。
@@ -162,6 +164,9 @@ private:
     //! 源画面尺寸（含裁剪）；还没有帧时用目标窗口矩形 - 裁剪估算。
     QSize contentSourceSize() const;
     void stopFromShortcut(const QString& what);
+    //! 排到事件循环下一轮再 quit：quit() 会同步走 aboutToQuit -> stop() 拆掉 Injector，
+    //! 在 Injector::drain()/QSocketNotifier::activated 的发射里直接调用会造成 use-after-free。
+    void requestQuit();
 
     // ---- 真实输入层（portal EIS + XI2 原始位移 + 自绘光标）----
     //! 按 Setup::inputBackend 建立输入层：portal 异步启动，失败自动回退 synthetic。
@@ -228,6 +233,8 @@ private:
     QString m_portalRestoreToken;
     QRect m_gameRect;
     double m_eisScale = 1.0;
+    bool m_eisCalibrated = true; //!< false = 标定失败（HUD 标注"坐标可能偏移"）
+    bool m_inputTrace = false;
     double m_renderDpr = 1.0;
     bool m_portalPending = false;
     int m_virtualMoves = 0;

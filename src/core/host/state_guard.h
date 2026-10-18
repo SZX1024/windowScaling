@@ -26,6 +26,9 @@ struct ActiveScaleState {
 //! 残留状态文件路径（必要时创建目录由 writeActiveScaleState 负责）。
 QString activeScaleStatePath();
 
+//! 致命信号日志路径（崩溃处理器只往这里追加一行，见 host_app.cpp handleFatalSignal）。
+QString fatalCrashLogPath();
+
 bool writeActiveScaleState(const ActiveScaleState& state, QString* error = nullptr);
 bool clearActiveScaleState();
 

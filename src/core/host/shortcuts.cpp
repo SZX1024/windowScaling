@@ -209,15 +209,16 @@ bool Shortcuts::open()
 
 void Shortcuts::close()
 {
-    if (!m_dpy) {
-        return;
-    }
-    ungrabAll();
+    // notifier 先摘（哪怕 Display 已经关掉）：顺序反了就会在已关闭的 fd 上继续派发（DEBT-002）。
     if (m_notifier) {
         m_notifier->setEnabled(false);
         delete m_notifier;
         m_notifier = nullptr;
     }
+    if (!m_dpy) {
+        return;
+    }
+    ungrabAll();
     XSync(m_dpy, False);
     XCloseDisplay(m_dpy);
     m_dpy = nullptr;

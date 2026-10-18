@@ -269,7 +269,7 @@ bool HostSession::start(const Setup& setup, QString* error)
 
     QObject::connect(m_injector.get(), &Injector::escPressed, this, [this] {
         if (m_quitOnEscape) {
-            QCoreApplication::quit();
+            requestQuit();
         } else {
             emit stopRequested();
         }
@@ -283,14 +283,20 @@ bool HostSession::start(const Setup& setup, QString* error)
     applyShortcuts(setup.shortcuts);
 
     auto* injectorNotifier = new QSocketNotifier(m_injector->fd(), QSocketNotifier::Read, this);
-    QObject::connect(injectorNotifier, &QSocketNotifier::activated, this,
-                     [this] { m_injector->drain(); });
+    QObject::connect(injectorNotifier, &QSocketNotifier::activated, this, [this] {
+        if (m_injector) { // stop() 已把注入器关掉：绝不 deref 空 unique_ptr
+            m_injector->drain();
+        }
+    });
     m_injectorNotifier = injectorNotifier;
 
     if (m_hotkeys->fd() >= 0) {
         auto* hotkeyNotifier = new QSocketNotifier(m_hotkeys->fd(), QSocketNotifier::Read, this);
-        QObject::connect(hotkeyNotifier, &QSocketNotifier::activated, this,
-                         [this] { m_hotkeys->drain(); });
+        QObject::connect(hotkeyNotifier, &QSocketNotifier::activated, this, [this] {
+            if (m_hotkeys) {
+                m_hotkeys->drain();
+            }
+        });
         m_hotkeyNotifier = hotkeyNotifier;
     }
 
@@ -306,6 +312,7 @@ bool HostSession::start(const Setup& setup, QString* error)
     m_inputPreference = setup.inputBackend.trimmed().isEmpty() ? QStringLiteral("auto")
                                                               : setup.inputBackend;
     m_portalRestoreToken = setup.portalRestoreToken;
+    m_inputTrace = setup.inputTrace;
     startInputLayer();
 
     writeActiveState();
@@ -703,7 +710,7 @@ void HostSession::checkTarget()
         m_running = false;
         emit targetLost();
         if (m_quitOnEscape) {
-            QCoreApplication::quit();
+            requestQuit();
         } else {
             emit stopRequested();
         }
@@ -739,12 +746,21 @@ void HostSession::stop()
     m_stopped = true;
     m_running = false;
 
-    delete m_injectorNotifier;
-    m_injectorNotifier = nullptr;
-    delete m_hotkeyNotifier;
-    m_hotkeyNotifier = nullptr;
-    delete m_watchdog;
-    m_watchdog = nullptr;
+    // 顺序铁律：先停定时器 / 摘掉 notifier，再关 X Display。
+    // 反过来（Display 已关、notifier 还 enabled）就是 PID 292007 那次 XPending 段错误的成因。
+    const auto dropNotifier = [](QObject*& slot) {
+        if (!slot) {
+            return;
+        }
+        if (auto* notifier = qobject_cast<QSocketNotifier*>(slot)) {
+            notifier->setEnabled(false);
+        }
+        delete slot;
+        slot = nullptr;
+    };
+    dropNotifier(m_injectorNotifier);
+    dropNotifier(m_hotkeyNotifier);
+    dropNotifier(m_watchdog);
 
     // 先还原 Shape 输入区域 / 停掉 EIS 会话，再销毁 overlay 窗口。
     stopInputLayer();
@@ -773,6 +789,15 @@ void HostSession::stop()
     }
 
     clearActiveState();
+}
+
+void HostSession::requestQuit()
+{
+    // 不能直接 QCoreApplication::quit()：quit() -> QCoreApplication::exit() 会**同步**发射
+    // aboutToQuit，而我们连在上面的 stop() 会关掉 Injector / PointerTracker 的 Display。
+    // 若调用点正处在 Injector::drain() 的 emit 里，回到 drain 的循环就会对已释放对象/Display
+    // 调 XPending（PID 292007 的崩溃栈）。排到下一轮事件循环即可彻底断开这条重入路径。
+    QMetaObject::invokeMethod(this, [] { QCoreApplication::quit(); }, Qt::QueuedConnection);
 }
 
 // ===== 真实输入层：portal RemoteDesktop.ConnectToEIS + libei 绝对指针 =====================
@@ -888,33 +913,41 @@ void HostSession::startInputLayer()
 void HostSession::onPortalStarted()
 {
     m_portalPending = false;
+    if (!m_portal) {
+        return; // stop() 已经在回调里跑过
+    }
 
     // EIS 绝对坐标是逻辑像素（探测坑 #3）：先标定「逻辑 -> 物理」缩放。
+    // 候选集合逐个实测取残差最小者（不再"失败就静默 1.0"，那会在 1.25/2.0 的桌面上按比例偏移）。
     double scale = 0.0;
+    double residual = 0.0;
+    int candidates = 0;
+    m_eisCalibrated = true;
     const QString override = qEnvironmentVariable("WS_EIS_SCALE").trimmed();
     if (!override.isEmpty()) {
         bool ok = false;
         const double value = override.toDouble(&ok);
         if (ok && value > 0.0) {
             scale = value;
-            std::fprintf(stderr, "[input] EIS 缩放来自 WS_EIS_SCALE=%.4f\n", scale);
+            std::fprintf(stderr, "[input] EIS 缩放来自 WS_EIS_SCALE=%.4f（跳过标定）\n", scale);
         }
     }
     if (scale <= 0.0 && m_tracker && m_portal) {
-        double residual = 0.0;
-        const double measured = m_tracker->calibrateScale(m_portal.get(), &residual);
-        if (measured > 0.0) {
-            scale = measured;
-            std::fprintf(stderr,
-                         "[input] EIS 逻辑/物理缩放标定 = %.4f（两轴一致，残差 %.2f px）\n", scale,
-                         residual);
-        }
+        scale = m_tracker->calibrateScale(m_portal.get(), &residual, &candidates);
+        m_eisCalibrated = scale > 0.0;
     }
     if (scale <= 0.0) {
         scale = 1.0;
+        m_eisCalibrated = false;
         std::fprintf(stderr,
-                     "[input] 警告：EIS 缩放标定失败，按 1.0 处理；指针落点可能按桌面缩放偏移"
-                     "（可用 WS_EIS_SCALE 指定）\n");
+                     "[input] ⚠ EIS 缩放标定失败（%d 个候选全部超出 2px 容差）：暂按 1.0 继续，"
+                     "指针落点可能按桌面缩放偏移；HUD 已标注「坐标可能偏移」"
+                     "（可用 WS_EIS_SCALE=1.25 之类手工指定）\n",
+                     candidates);
+    } else {
+        std::fprintf(stderr,
+                     "[input] EIS 逻辑/物理缩放标定 = %.4f（候选 %d 个，残差 %.2f px）\n", scale,
+                     candidates, residual);
     }
     m_eisScale = scale;
     m_portal->setLogicalScale(m_eisScale);
@@ -928,6 +961,10 @@ void HostSession::onPortalStarted()
 
     m_backend = ws::input::Backend::Portal;
     m_inputBackendName = m_portal->backendName();
+    if (!m_eisCalibrated) {
+        // HUD（render_view 的 "input:" 行）直接显示这个字符串：用户看得见"可能偏移"。
+        m_inputBackendName += QStringLiteral(" ⚠坐标可能偏移(标定失败)");
+    }
     if (RenderGLWidget* widget = gl()) {
         widget->setInputBackendName(m_inputBackendName);
         widget->setCursor(Qt::BlankCursor); // 真实指针在游戏窗内，光标由我们自己画
@@ -1033,6 +1070,17 @@ void HostSession::updateVirtualCursor()
         targetPhysical = ws::input::gameLocalToScreenPhysical(m_gameRect, gameLocal);
     }
     m_portal->moveToPhysical(targetPhysical.x(), targetPhysical.y());
+    // --input-trace：每 30 次搬移一行「期望/实测/残差」——用户判断"点得准不准"的唯一依据。
+    if (m_inputTrace && m_virtualMoves % 30 == 0) {
+        const QPointF measured = m_tracker ? m_tracker->queryPointer() : QPointF(-1, -1);
+        const QPointF eisLogical = ws::input::physicalToLogical(targetPhysical, m_eisScale);
+        std::fprintf(stderr, "%s\n",
+                     ws::input::formatPointerTrace(screenPos, toolbarMode, gameLocalDebug, eisLogical,
+                                                   measured, m_eisScale)
+                         .toUtf8()
+                         .constData());
+        std::fflush(stderr);
+    }
     if (m_virtualMoves == 0) {
         std::fprintf(stderr,
                      "[input] 首帧搬指针: 虚拟光标屏幕=(%.0f,%.0f) overlay=(%dx%d+%d+%d) "
@@ -1056,6 +1104,9 @@ void HostSession::stopInputLayer()
         m_inputTimer->stop();
     }
     if (m_trackerNotifier) {
+        if (auto* notifier = qobject_cast<QSocketNotifier*>(m_trackerNotifier)) {
+            notifier->setEnabled(false); // 先摘掉，再关 tracker 的 X 连接
+        }
         delete m_trackerNotifier;
         m_trackerNotifier = nullptr;
     }

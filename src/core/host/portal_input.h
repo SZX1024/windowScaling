@@ -53,7 +53,10 @@ public:
     //! 非阻塞：CreateSession -> SelectDevices -> Start -> ConnectToEIS 全链路异步。
     //! restoreToken 非空时随 Start 请求带上，争取免弹窗（该路径本轮仍未端到端验证）。
     void start(const QString &restoreToken);
+    //! 幂等：重复调用安全；析构路径也走它，且不发射任何信号。
     void stop();
+    //! 手动排空一次 libei 事件（标定/自检用：不依赖 Qt 定时器，避免嵌套事件循环）。
+    void pumpOnce();
 
     bool isActive() const { return m_state == State::Active; }
     bool busy() const { return m_state == State::Busy; }
@@ -123,6 +126,9 @@ private:
     void *m_device = nullptr;
     bool m_emulating = false;
     bool m_resumedSeen = false;
+    bool m_stopping = false;   //!< stop() 重入守卫
+    bool m_inPump = false;     //!< pumpLibei 重入守卫（标定里手动 pumpOnce 会重入）
+    bool m_shuttingDown = false; //!< 析构中：禁止 emit failed（避免重入 HostSession::stop）
     unsigned int m_seq = 0;
     int m_resumedTicks = 0;
 };

@@ -12,6 +12,8 @@
 #include <QPointF>
 #include <QRect>
 #include <QSize>
+#include <QString>
+#include <QVector>
 
 namespace ws::input {
 
@@ -50,5 +52,36 @@ inline QPointF logicalToPhysical(const QPointF &logical, double eisScale)
     const double scale = eisScale > 0.0 ? eisScale : 1.0;
     return QPointF(logical.x() * scale, logical.y() * scale);
 }
+
+// ---- EIS 缩放标定（纯函数，--input-selftest 用假读数验证选优逻辑）-----------------------------
+
+//! 一次「注入逻辑点 -> XQueryPointer 读回物理点」的读数。
+struct ScaleSample {
+    QPointF logical;  //!< 注入的 EIS 逻辑坐标
+    QPointF physical; //!< 读回的 X 物理坐标
+};
+
+struct ScaleChoice {
+    double scale = 0.0;    //!< 选中的缩放；0 = 所有候选都超出容差
+    double residual = 0.0; //!< 选中候选的最大残差（物理像素）
+    int candidates = 0;    //!< 参与比较的候选数量
+};
+
+//! 候选缩放集合：Qt devicePixelRatio、1.0、1.25、1.5、2.0、物理宽/逻辑宽。
+//! 去重、只保留 (0.5, 4.0) 内的值；顺序 = 参数给定顺序（dpr 最优先，便于"意料之中"的选优）。
+QVector<double> scaleCandidates(double devicePixelRatio, int physicalWidth, int logicalWidth);
+
+//! 单个候选在全部读数上的最大残差（物理像素）：max|physical - logical*scale|。
+double scaleResidual(const QVector<ScaleSample> &samples, double scale);
+
+//! 逐个候选算 scaleResidual，取残差最小者；残差 > tolerance 判失败（scale=0）。
+ScaleChoice selectScale(const QVector<double> &candidates, const QVector<ScaleSample> &samples,
+                        double tolerance);
+
+//! --input-trace 的一行（真机与自检共用同一实现，保证格式可测）。
+//! 例：虚拟光标=(939,964) 模式=game gameLocal=(178,193) EIS目标(逻辑)=(751,771)
+//!     实测指针=(938,963) 残差=(-1,-1)
+QString formatPointerTrace(const QPointF &virtualPos, bool toolbarMode, const QPoint &gameLocal,
+                           const QPointF &eisLogical, const QPointF &measured, double eisScale);
 
 } // namespace ws::input
