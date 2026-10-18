@@ -139,22 +139,11 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     setup.windowedScale = ws::windowedScaleFromProfile(profile);
     setup.targetTitle = title;
     setup.cropMargins = ws::cropMarginsFromProfile(profile);
-    // 真实输入层：配置里的 inputBackend（auto|portal|synthetic）+ 上次的 restore_token。
-    setup.inputBackend = settings.inputBackend;
-    setup.portalRestoreToken = settings.portalRestoreToken;
 
     auto session = std::make_unique<HostSession>();
     session->setQuitOnEscape(false);
     connect(session.get(), &HostSession::stopRequested, this, &ScalingController::stop,
             Qt::QueuedConnection);
-    connect(session.get(), &HostSession::portalRestoreTokenAcquired, session.get(),
-            [](const QString& token) {
-                QString error;
-                if (!ws::settings::storePortalRestoreToken(token, &error)) {
-                    std::fprintf(stderr, "ws: restore_token 存盘失败：%s\n",
-                                 error.toUtf8().constData());
-                }
-            });
     connect(session.get(), &HostSession::targetLost, this, &ScalingController::stop,
             Qt::QueuedConnection);
     connect(session.get(), &HostSession::shortcutFailed, this,

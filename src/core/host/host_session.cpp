@@ -2,9 +2,6 @@
 
 #include "hotkeys.h"
 #include "injector.h"
-#include "input_mapping.h"
-#include "overlay_shape.h"
-#include "pointer_tracker.h"
 #include "render_view.h"
 #include "screenshot.h"
 #include "shortcuts.h"
@@ -80,11 +77,6 @@ bool HostSession::start(const Setup& setup, QString* error)
         return true;
     }
     m_stopped = false;
-
-    // Qt 逻辑像素 -> X 物理像素的换算系数（Xwayland 下 Qt 报 1.25）。
-    if (QScreen* screen = QGuiApplication::primaryScreen()) {
-        m_renderDpr = qMax(1.0, screen->devicePixelRatio());
-    }
 
     m_injector = std::make_unique<Injector>();
     if (!m_injector->open()) {
@@ -177,20 +169,15 @@ bool HostSession::start(const Setup& setup, QString* error)
     m_screenshotTitle = setup.screenshotTitle.isEmpty() ? setup.title : setup.screenshotTitle;
     m_screenshotProcess = setup.screenshotProcess;
 
-    // 真实输入层（portal）下这些信号不再注入合成事件：物理设备本身就在游戏窗口上，
-    // 再注入一遍会让接收方看到「同一时刻两套事件」（BUG-001 的成因之一）。
     QObject::connect(widget, &RenderGLWidget::pointerMoved, this,
                      [this](const QPoint& point, unsigned int state) {
-                         if (m_backend != ws::input::Backend::Synthetic) {
-                             return;
-                         }
                          if (m_injector) {
                              m_injector->motion(point, state);
                          }
                      });
     QObject::connect(widget, &RenderGLWidget::pointerButton, this,
                      [this](int button, bool pressed, const QPoint& point, unsigned int state) {
-                         if (m_backend != ws::input::Backend::Synthetic || !m_injector) {
+                         if (!m_injector) {
                              return;
                          }
                          if (qEnvironmentVariableIsSet("WS_INPUT_DEBUG")) {
@@ -209,9 +196,6 @@ bool HostSession::start(const Setup& setup, QString* error)
                      });
     QObject::connect(widget, &RenderGLWidget::pointerWheel, this,
                      [this](int notches, bool up, const QPoint& point, unsigned int state) {
-                         if (m_backend != ws::input::Backend::Synthetic) {
-                             return;
-                         }
                          if (m_injector) {
                              m_injector->wheel(notches, up, point, state);
                          }
@@ -307,13 +291,6 @@ bool HostSession::start(const Setup& setup, QString* error)
     m_watchdog = watchdog;
 
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { stop(); });
-
-    // ---- 真实输入层：portal(EIS) 优先，失败自动回退 synthetic ----
-    m_inputPreference = setup.inputBackend.trimmed().isEmpty() ? QStringLiteral("auto")
-                                                              : setup.inputBackend;
-    m_portalRestoreToken = setup.portalRestoreToken;
-    m_inputTrace = setup.inputTrace;
-    startInputLayer();
 
     writeActiveState();
     m_running = true;
@@ -448,12 +425,6 @@ void HostSession::applyDisplayMode(bool windowed)
                 m_windowedScale > 0.0 ? QString::number(m_windowedScale, 'f', 2).toUtf8().constData()
                                       : "auto",
                 overlayId);
-    {
-        const QRect overlayScreen = overlayScreenRect();
-        std::printf("[input] overlay 屏幕物理矩形=%dx%d+%d+%d（Qt dpr=%.2f）\n",
-                    overlayScreen.width(), overlayScreen.height(), overlayScreen.x(),
-                    overlayScreen.y(), m_renderDpr);
-    }
     std::fflush(stdout);
 }
 
@@ -762,9 +733,6 @@ void HostSession::stop()
     dropNotifier(m_hotkeyNotifier);
     dropNotifier(m_watchdog);
 
-    // 先还原 Shape 输入区域 / 停掉 EIS 会话，再销毁 overlay 窗口。
-    stopInputLayer();
-
     closeOverlay();
 
     if (m_injector) {
@@ -794,340 +762,8 @@ void HostSession::stop()
 void HostSession::requestQuit()
 {
     // 不能直接 QCoreApplication::quit()：quit() -> QCoreApplication::exit() 会**同步**发射
-    // aboutToQuit，而我们连在上面的 stop() 会关掉 Injector / PointerTracker 的 Display。
+    // aboutToQuit，而我们连在上面的 stop() 会关掉 Injector 的 Display。
     // 若调用点正处在 Injector::drain() 的 emit 里，回到 drain 的循环就会对已释放对象/Display
     // 调 XPending（PID 292007 的崩溃栈）。排到下一轮事件循环即可彻底断开这条重入路径。
     QMetaObject::invokeMethod(this, [] { QCoreApplication::quit(); }, Qt::QueuedConnection);
 }
-
-// ===== 真实输入层：portal RemoteDesktop.ConnectToEIS + libei 绝对指针 =====================
-//
-// 分工（设计见 docs/INPUT-CHANNEL-PROBE.md §7）：
-//   PointerTracker  用 XI2 原始位移维护「虚拟光标」（原始事件不受窗口路由影响）；
-//   OverlayShape    把缩放窗的 X 输入区域置空 -> 物理事件直接落到下面的游戏窗口；
-//   PortalInput     每帧把真实指针搬到目标点，于是游戏收到的是**真实**移动事件，
-//                   物理点击也直接落在游戏窗口上 —— 不再需要 XSendEvent。
-//
-// 目标点：
-//   游戏模式   = 游戏窗口原点 + 映射后的 gameLocal（物理像素 / EIS 缩放 = 逻辑像素）
-//   工具栏模式 = 虚拟光标所在的屏幕坐标（同时把 overlay 输入区域收回工具栏矩形）
-
-QRect HostSession::overlayScreenRect() const
-{
-    if (!m_view) {
-        return QRect();
-    }
-    // 优先直接问 X：窗口在根窗口坐标系里的物理像素矩形，避免 Qt 逻辑坐标 / dpr 的二次换算。
-    if (m_tracker && m_overlayId != 0) {
-        const QRect fromX = m_tracker->windowGeometry(m_overlayId);
-        if (!fromX.isEmpty()) {
-            return fromX;
-        }
-    }
-    const QPoint origin = m_view->mapToGlobal(QPoint(0, 0));
-    const QSize size = m_view->size();
-    return QRect(int(std::lround(origin.x() * m_renderDpr)),
-                 int(std::lround(origin.y() * m_renderDpr)),
-                 int(std::lround(size.width() * m_renderDpr)),
-                 int(std::lround(size.height() * m_renderDpr)));
-}
-
-void HostSession::startInputLayer()
-{
-    QString preference;
-    if (!ws::input::parseBackendPreference(m_inputPreference, &preference)) {
-        std::fprintf(stderr, "ws: --input=%s 无法识别（只接受 auto|portal|synthetic），按 auto 处理\n",
-                     m_inputPreference.toUtf8().constData());
-        preference = QStringLiteral("auto");
-    }
-    m_inputPreference = preference;
-
-    m_gameRect = m_injector ? m_injector->gameRect() : QRect();
-
-    if (preference == QLatin1String("synthetic")) {
-        const ws::input::Resolution resolution = ws::input::resolveBackend(preference, false, QString());
-        std::fprintf(stderr, "%s\n", resolution.log.toUtf8().constData());
-        m_backend = resolution.backend;
-        m_inputBackendName = ws::input::backendName(m_backend);
-        if (gl()) {
-            gl()->setInputBackendName(m_inputBackendName);
-        }
-        m_backend = ws::input::Backend::Synthetic;
-        emit inputBackendChanged(m_inputBackendName);
-        return;
-    }
-
-    // ---- 虚拟光标载体 ----
-    QString error;
-    m_tracker = std::make_unique<PointerTracker>();
-    if (!m_tracker->open(&error)) {
-        const ws::input::Resolution resolution = ws::input::resolveBackend(
-            preference, false, QStringLiteral("XInput2 原始事件不可用：%1").arg(error));
-        std::fprintf(stderr, "%s\n", resolution.log.toUtf8().constData());
-        m_tracker.reset();
-        m_backend = ws::input::Backend::Synthetic;
-        m_inputBackendName = ws::input::backendName(m_backend);
-        if (gl()) {
-            gl()->setInputBackendName(m_inputBackendName);
-        }
-        emit inputBackendChanged(m_inputBackendName);
-        return;
-    }
-    auto* notifier = new QSocketNotifier(m_tracker->fd(), QSocketNotifier::Read, this);
-    QObject::connect(notifier, &QSocketNotifier::activated, this, [this] {
-        if (m_tracker) {
-            m_tracker->drain(); // 只累积；应用与搬指针统一在 120Hz 定时器里做（合并高频事件）
-        }
-    });
-    m_trackerNotifier = notifier;
-
-    m_shape = std::make_unique<OverlayShape>();
-    if (!m_shape->open(&error)) {
-        std::fprintf(stderr, "[input] Shape 输入区域不可用：%s（工具栏点击可能被游戏吃掉）\n",
-                     error.toUtf8().constData());
-        m_shape.reset();
-    }
-
-    // ---- portal 会话（异步，失败自动回退）----
-    m_portal = std::make_unique<PortalInput>();
-    QObject::connect(m_portal.get(), &PortalInput::started, this, &HostSession::onPortalStarted);
-    QObject::connect(m_portal.get(), &PortalInput::failed, this, &HostSession::onPortalFailed);
-    QObject::connect(m_portal.get(), &PortalInput::acquiredRestoreToken, this,
-                     [this](const QString& token) { emit portalRestoreTokenAcquired(token); });
-
-    m_inputTimer = new QTimer(this);
-    m_inputTimer->setInterval(8); // ~120Hz（设计：每个渲染帧或固定 120Hz 定时器）
-    QObject::connect(m_inputTimer, &QTimer::timeout, this, &HostSession::updateVirtualCursor);
-
-    if (m_backend == ws::input::Backend::Synthetic) {
-        m_inputBackendName = ws::input::backendName(m_backend);
-        if (gl()) {
-            gl()->setInputBackendName(m_inputBackendName);
-        }
-    }
-    m_portalPending = true;
-    std::fprintf(stderr, "[input] 正在建立 portal(EIS) 通道；若弹出系统授权框请点【允许】\n");
-    m_portal->start(m_portalRestoreToken);
-}
-
-void HostSession::onPortalStarted()
-{
-    m_portalPending = false;
-    if (!m_portal) {
-        return; // stop() 已经在回调里跑过
-    }
-
-    // EIS 绝对坐标是逻辑像素（探测坑 #3）：先标定「逻辑 -> 物理」缩放。
-    // 候选集合逐个实测取残差最小者（不再"失败就静默 1.0"，那会在 1.25/2.0 的桌面上按比例偏移）。
-    double scale = 0.0;
-    double residual = 0.0;
-    int candidates = 0;
-    m_eisCalibrated = true;
-    const QString override = qEnvironmentVariable("WS_EIS_SCALE").trimmed();
-    if (!override.isEmpty()) {
-        bool ok = false;
-        const double value = override.toDouble(&ok);
-        if (ok && value > 0.0) {
-            scale = value;
-            std::fprintf(stderr, "[input] EIS 缩放来自 WS_EIS_SCALE=%.4f（跳过标定）\n", scale);
-        }
-    }
-    if (scale <= 0.0 && m_tracker && m_portal) {
-        scale = m_tracker->calibrateScale(m_portal.get(), &residual, &candidates);
-        m_eisCalibrated = scale > 0.0;
-    }
-    if (scale <= 0.0) {
-        scale = 1.0;
-        m_eisCalibrated = false;
-        std::fprintf(stderr,
-                     "[input] ⚠ EIS 缩放标定失败（%d 个候选全部超出 2px 容差）：暂按 1.0 继续，"
-                     "指针落点可能按桌面缩放偏移；HUD 已标注「坐标可能偏移」"
-                     "（可用 WS_EIS_SCALE=1.25 之类手工指定）\n",
-                     candidates);
-    } else {
-        std::fprintf(stderr,
-                     "[input] EIS 逻辑/物理缩放标定 = %.4f（候选 %d 个，残差 %.2f px）\n", scale,
-                     candidates, residual);
-    }
-    m_eisScale = scale;
-    m_portal->setLogicalScale(m_eisScale);
-
-    if (m_tracker) {
-        const QPointF pointer = m_tracker->queryPointer();
-        if (pointer.x() >= 0.0) {
-            m_tracker->setPosition(pointer);
-        }
-    }
-
-    m_backend = ws::input::Backend::Portal;
-    m_inputBackendName = m_portal->backendName();
-    if (!m_eisCalibrated) {
-        // HUD（render_view 的 "input:" 行）直接显示这个字符串：用户看得见"可能偏移"。
-        m_inputBackendName += QStringLiteral(" ⚠坐标可能偏移(标定失败)");
-    }
-    if (RenderGLWidget* widget = gl()) {
-        widget->setInputBackendName(m_inputBackendName);
-        widget->setCursor(Qt::BlankCursor); // 真实指针在游戏窗内，光标由我们自己画
-        widget->setVirtualCursor(QPointF(0, 0), true);
-    }
-    if (m_shape) {
-        m_shape->setInputRegion(m_overlayId, QRect()); // 立即输入穿透
-    }
-    if (m_inputTimer) {
-        m_inputTimer->start();
-    }
-    std::fprintf(stderr, "[input] 后端=%s 能力=[%s] 缩放=%.4f 会话=%s\n",
-                 m_inputBackendName.toUtf8().constData(),
-                 m_portal->capabilities().join(QStringLiteral(", ")).toUtf8().constData(),
-                 m_eisScale, m_portal->sessionHandle().toUtf8().constData());
-    std::fflush(stderr);
-    emit inputBackendChanged(m_inputBackendName);
-}
-
-void HostSession::onPortalFailed(const QString& reason)
-{
-    m_portalPending = false;
-    const ws::input::Resolution resolution =
-        ws::input::resolveBackend(m_inputPreference, false, reason);
-    std::fprintf(stderr, "%s\n", resolution.log.toUtf8().constData());
-    std::fflush(stderr);
-
-    m_backend = ws::input::Backend::Synthetic;
-    m_inputBackendName = ws::input::backendName(m_backend);
-    if (m_inputTimer) {
-        m_inputTimer->stop();
-    }
-    if (m_shape) {
-        m_shape->restore(m_overlayId); // 回退后 overlay 必须重新收得到鼠标事件
-    }
-    if (RenderGLWidget* widget = gl()) {
-        widget->setVirtualCursor(QPointF(0, 0), false);
-        widget->unsetCursor();
-        widget->setInputBackendName(m_inputBackendName);
-    }
-    emit inputBackendChanged(m_inputBackendName);
-}
-
-void HostSession::updateVirtualCursor()
-{
-    RenderGLWidget* widget = gl();
-    if (m_backend != ws::input::Backend::Portal || !m_portal || !m_portal->isActive() || !m_tracker
-        || !widget) {
-        return;
-    }
-    m_tracker->flush();
-
-    const QPointF screenPos = m_tracker->position();
-    const QRect overlay = overlayScreenRect();
-    if (overlay.isEmpty()) {
-        return;
-    }
-    const QPointF localPhysical = screenPos - QPointF(overlay.topLeft());
-    const QPoint localLogical(int(std::lround(localPhysical.x() / m_renderDpr)),
-                              int(std::lround(localPhysical.y() / m_renderDpr)));
-
-    // 工具栏 AutoHide 判定要用虚拟光标（overlay 收不到 Qt 鼠标事件了）。
-    widget->setVirtualPointer(QPointF(localLogical), overlay.contains(screenPos.toPoint()));
-
-    const bool toolbarVisible = widget->toolbarState() != ToolbarState::Off
-                                && widget->toolbarVisible();
-    if (toolbarVisible) {
-        const QRect bar = widget->toolbarGeometry();
-        m_tracker->setHotZone(
-            QRectF(overlay.x() + bar.x() * m_renderDpr, overlay.y() + bar.y() * m_renderDpr,
-                   bar.width() * m_renderDpr, bar.height() * m_renderDpr),
-            true);
-    } else {
-        m_tracker->setHotZone(QRectF(), false);
-    }
-    const bool toolbarMode = m_tracker->zone() == PointerTracker::Zone::Toolbar;
-
-    // overlay 输入区域：工具栏模式收回工具栏，其余全部穿透给游戏。
-    if (m_shape) {
-        QRect region;
-        if (toolbarMode) {
-            const QRect bar = widget->toolbarGeometry();
-            region = QRect(int(std::lround(bar.x() * m_renderDpr)),
-                           int(std::lround(bar.y() * m_renderDpr)),
-                           int(std::lround(bar.width() * m_renderDpr)),
-                           int(std::lround(bar.height() * m_renderDpr)));
-        }
-        m_shape->setInputRegion(m_overlayId, region);
-    }
-
-    // 自绘光标（控件内坐标）。
-    widget->setVirtualCursor(QPointF(localLogical), true);
-
-    // EIS 目标点。
-    QPointF targetPhysical;
-    QPoint gameLocalDebug;
-    if (toolbarMode) {
-        targetPhysical = screenPos;
-    } else {
-        const QPoint gameLocal = ws::input::gameLocalFromLocal(
-            widget->destRect(), widget->sourceSize(), widget->cropMargins(), localLogical);
-        gameLocalDebug = gameLocal;
-        targetPhysical = ws::input::gameLocalToScreenPhysical(m_gameRect, gameLocal);
-    }
-    m_portal->moveToPhysical(targetPhysical.x(), targetPhysical.y());
-    // --input-trace：每 30 次搬移一行「期望/实测/残差」——用户判断"点得准不准"的唯一依据。
-    if (m_inputTrace && m_virtualMoves % 30 == 0) {
-        const QPointF measured = m_tracker ? m_tracker->queryPointer() : QPointF(-1, -1);
-        const QPointF eisLogical = ws::input::physicalToLogical(targetPhysical, m_eisScale);
-        std::fprintf(stderr, "%s\n",
-                     ws::input::formatPointerTrace(screenPos, toolbarMode, gameLocalDebug, eisLogical,
-                                                   measured, m_eisScale)
-                         .toUtf8()
-                         .constData());
-        std::fflush(stderr);
-    }
-    if (m_virtualMoves == 0) {
-        std::fprintf(stderr,
-                     "[input] 首帧搬指针: 虚拟光标屏幕=(%.0f,%.0f) overlay=(%dx%d+%d+%d) "
-                     "模式=%s gameLocal=(%d,%d) EIS 物理=(%.0f,%.0f)\n",
-                     screenPos.x(), screenPos.y(), overlay.width(), overlay.height(), overlay.x(),
-                     overlay.y(), toolbarMode ? "工具栏" : "游戏", gameLocalDebug.x(),
-                     gameLocalDebug.y(), targetPhysical.x(), targetPhysical.y());
-        std::fflush(stderr);
-    }
-    ++m_virtualMoves;
-}
-
-void HostSession::stopInputLayer()
-{
-    if (m_virtualMoves > 0) {
-        std::fprintf(stderr, "[input] 会话结束：虚拟光标累计搬移 %d 次（后端=%s）\n", m_virtualMoves,
-                     m_inputBackendName.toUtf8().constData());
-        std::fflush(stderr);
-    }
-    if (m_inputTimer) {
-        m_inputTimer->stop();
-    }
-    if (m_trackerNotifier) {
-        if (auto* notifier = qobject_cast<QSocketNotifier*>(m_trackerNotifier)) {
-            notifier->setEnabled(false); // 先摘掉，再关 tracker 的 X 连接
-        }
-        delete m_trackerNotifier;
-        m_trackerNotifier = nullptr;
-    }
-    if (m_portal) {
-        m_portal->stop();
-        m_portal.reset();
-    }
-    if (m_shape) {
-        m_shape->restore(m_overlayId);
-        m_shape->close();
-        m_shape.reset();
-    }
-    if (m_tracker) {
-        m_tracker->close();
-        m_tracker.reset();
-    }
-    if (RenderGLWidget* widget = gl()) {
-        widget->setVirtualCursor(QPointF(0, 0), false);
-        widget->unsetCursor();
-    }
-    m_backend = ws::input::Backend::Synthetic;
-    m_portalPending = false;
-}
-
