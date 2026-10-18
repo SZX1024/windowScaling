@@ -51,7 +51,48 @@ bool Injector::open()
     m_netWmState = XInternAtom(m_dpy, "_NET_WM_STATE", False);
     m_belowAtom = XInternAtom(m_dpy, "_NET_WM_STATE_BELOW", False);
     m_keyGuard.start();
+
+    // 取一次服务器时间基准（PropertyNotify.time）。事件 time 恒为 0 时，部分 UI 框架
+    // 会把连续点击判为"同一时刻"，表现为第一次点击不生效。
+    const Window probe = XCreateSimpleWindow(m_dpy, m_root, -10, -10, 1, 1, 0, 0, 0);
+    if (probe) {
+        XSelectInput(m_dpy, probe, PropertyChangeMask);
+        const Atom atom = XInternAtom(m_dpy, "WS_TIME_PROBE", False);
+        XChangeProperty(m_dpy, probe, atom, XA_STRING, 8, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>("x"), 1);
+        // 服务器是异步的：先 XSync 把请求送出去，再最多等 50ms 取回 PropertyNotify
+        for (int round = 0; round < 50 && !m_timeBase; ++round) {
+            XSync(m_dpy, False);
+            while (XPending(m_dpy)) {
+                XEvent ev;
+                XNextEvent(m_dpy, &ev);
+                if (ev.type == PropertyNotify && ev.xproperty.atom == atom) {
+                    m_timeBase = ev.xproperty.time;
+                    m_timeBaseNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count();
+                    break;
+                }
+            }
+            if (!m_timeBase) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        XDestroyWindow(m_dpy, probe);
+        XSync(m_dpy, False);
+    }
     return true;
+}
+
+unsigned long Injector::nowMs() const
+{
+    if (!m_timeBase) {
+        return CurrentTime;
+    }
+    const qint64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+    return m_timeBase + static_cast<unsigned long>((ns - m_timeBaseNs) / 1000000);
 }
 
 void Injector::close()
@@ -293,7 +334,7 @@ void Injector::motion(const QPoint &p, unsigned int state)
     ev.xmotion.display = m_dpy;
     ev.xmotion.window = m_target;
     ev.xmotion.root = m_root;
-    ev.xmotion.time = CurrentTime;
+    ev.xmotion.time = nowMs();
     ev.xmotion.x = p.x();
     ev.xmotion.y = p.y();
     ev.xmotion.x_root = m_gameRect.x() + p.x();
@@ -309,22 +350,28 @@ void Injector::motion(const QPoint &p, unsigned int state)
 
 void Injector::button(int btn, bool pressed, const QPoint &p, unsigned int state)
 {
-    // 先把指针位置同步一次：部分程序用“最近一次移动”决定点击落点
-    motion(p, state);
+    // 事件里的 state 必须表示"事件发生前"的按键状态：
+    //  - 按下前该键还没按下 -> 剔除自身位。Qt 的 buttons() 在 press 事件里已经包含该键，
+    //    之前直接透传会先发一条"左键已按下"的 MotionNotify，游戏会认为拖动已经开始，
+    //    把随后的 ButtonPress 当成重复按下丢弃 —— 表现就是每次都要点两下才生效。
+    //  - 松开前该键仍按下 -> 置位。
+    const unsigned int stateBefore = pressed ? (state & ~maskOf(btn)) : (state | maskOf(btn));
+    // 再把指针位置同步一次：部分程序用"最近一次移动"决定点击落点
+    motion(p, stateBefore);
 
     XEvent ev{};
     ev.xbutton.type = pressed ? ButtonPress : ButtonRelease;
     ev.xbutton.display = m_dpy;
     ev.xbutton.window = m_target;
     ev.xbutton.root = m_root;
-    ev.xbutton.time = CurrentTime;
+    ev.xbutton.time = nowMs();
     ev.xbutton.x = p.x();
     ev.xbutton.y = p.y();
     ev.xbutton.x_root = m_gameRect.x() + p.x();
     ev.xbutton.y_root = m_gameRect.y() + p.y();
     // X 协议：事件里的 state 是“事件发生前”的按键状态。
     // 按下前该键未按下（剔除自身位）；松开前它仍按下（置位）。
-    ev.xbutton.state = pressed ? (state & ~maskOf(btn)) : (state | maskOf(btn));
+    ev.xbutton.state = stateBefore;
     ev.xbutton.button = static_cast<unsigned int>(btn);
     ev.xbutton.same_screen = True;
     if (btn >= 4 && btn <= 7) {

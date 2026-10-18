@@ -74,6 +74,11 @@ private:
 
     Stats m_stats;
 
+    // 服务器时间基准：X 事件 time 字段恒为 0 时，部分 UI 框架会把点击判为无效/同时刻
+    unsigned long m_timeBase = 0;
+    qint64 m_timeBaseNs = 0;
+    unsigned long nowMs() const;
+
     _XDisplay *m_dpy = nullptr;
     unsigned long m_root = 0;
     unsigned long m_target = 0;
