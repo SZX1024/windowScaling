@@ -16,15 +16,6 @@ static int ignoreXError(Display *, XErrorEvent *e)
     return 0;
 }
 
-static void sendTo(Display *dpy, Window win, XEvent &ev, long mask)
-{
-    if (!dpy || !win) {
-        return;
-    }
-    XSendEvent(dpy, win, False, mask, &ev);
-    XFlush(dpy);
-}
-
 Injector::Injector(QObject *parent)
     : QObject(parent)
 {
@@ -162,8 +153,20 @@ void Injector::focusGame()
     if (!m_dpy || !m_target) {
         return;
     }
+    // 只在焦点确实不在游戏窗口时才抢焦点：周期性无条件 XSetInputFocus 会让
+    // Wine 侧反复收到焦点变化，表现为“第一次点击只用来激活窗口”。
+    Window current = None;
+    int revert = 0;
+    XGetInputFocus(m_dpy, &current, &revert);
+    if (current == m_target) {
+        return;
+    }
     XSetInputFocus(m_dpy, m_target, RevertToParent, CurrentTime);
     XFlush(m_dpy);
+    if (qEnvironmentVariableIsSet("WS_INPUT_DEBUG")) {
+        std::fprintf(stderr, "[input] focus 0x%lx -> 0x%lx\n", current, m_target);
+        std::fflush(stderr);
+    }
 }
 
 void Injector::restackAbove(unsigned long overlayWinId)
@@ -233,15 +236,14 @@ static void debugLog(const char *tag, bool ok, unsigned long win, const QPoint &
     const int total = stats.motion + stats.press + stats.release + stats.wheel;
     if (!ok || total % 100 == 0) {
         std::fprintf(stderr,
-                     "[input] %-7s ok=%d target=0x%lx at=(%d,%d) total=%d dropped=%d redirected=%d\n",
+                     "[input] %-7s ok=%d target=0x%lx local=(%d,%d) total=%d dropped=%d redirected=%d\n",
                      tag, ok ? 1 : 0, win, p.x(), p.y(), total, stats.dropped, stats.redirected);
         std::fflush(stderr);
     }
 }
 
-static bool deliverEvent(Display *dpy, unsigned long target, unsigned long root,
-                         const QRect &gameRect, XEvent &ev, long mask,
-                         const QPoint &gameLocal, bool isButton, Injector::Stats &stats)
+static bool deliverEvent(Display *dpy, unsigned long target, const QRect &gameRect, XEvent &ev,
+                         long mask, const QPoint &gameLocal, bool isButton, Injector::Stats &stats)
 {
     if (!dpy || !target) {
         ++stats.dropped;
@@ -292,7 +294,7 @@ void Injector::motion(const QPoint &p, unsigned int state)
     ev.xmotion.state = state;
     ev.xmotion.is_hint = NotifyNormal;
     ++m_stats.motion;
-    const bool ok = deliverEvent(m_dpy, m_target, m_root, m_gameRect, ev, PointerMotionMask, p, false, m_stats);
+    const bool ok = deliverEvent(m_dpy, m_target, m_gameRect, ev, PointerMotionMask, p, false, m_stats);
     XFlush(m_dpy);
     debugLog("motion", ok, m_target, p, m_stats);
 }
@@ -324,7 +326,7 @@ void Injector::button(int btn, bool pressed, const QPoint &p, unsigned int state
     } else {
         ++m_stats.release;
     }
-    const bool ok = deliverEvent(m_dpy, m_target, m_root, m_gameRect, ev,
+    const bool ok = deliverEvent(m_dpy, m_target, m_gameRect, ev,
                                  pressed ? ButtonPressMask : ButtonReleaseMask, p, true, m_stats);
     XFlush(m_dpy);
     debugLog(pressed ? "press" : "release", ok, m_target, p, m_stats);

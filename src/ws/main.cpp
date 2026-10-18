@@ -1,17 +1,24 @@
-// ws：windowScaling v0.4 的第一个"能对真游戏用"的放大宿主。
+// ws：windowScaling v0.4 的放大宿主 + Magpie 风格界面。
 //   捕获（XDamage 门控）-> magpiefx 效果链 -> 等比/整数 Fit 呈现 + HUD。
 // 用法：
-//   ws [--window <id|标题片段>] [--chain "Bilinear,CAS/CAS"] [--set "CAS/CAS.sharpness=0.8"]...
+//   ws                                   不带参数启动主窗口（配置/托盘/放大会话）
+//   ws --tray                            直接驻留托盘（不显示主窗口）
+//   ws --scale [--window <id|标题片段>]  直接放大（原 CLI 行为）
+//   ws --ui-smoke <目录>                 自动化验收：5 个页面 grab() 存 PNG
+//   ws [--window ...] [--chain "Bilinear,CAS/CAS"] [--set "CAS/CAS.sharpness=0.8"]...
 //      [--hud on|off] [--no-damage] [--seconds N] [--list] [--selftest] [--dump-config]
 
 #include "config.h"
 #include "host_app.h"
+#include "ui/main_window.h"
+#include "ui/ui_smoke.h"
 #include "x11_source.h"
 
 #include <QApplication>
 #include <QCoreApplication>
 #include <QSurfaceFormat>
 #include <QStringList>
+#include <QTimer>
 
 #include <cstdio>
 #include <cstring>
@@ -22,6 +29,10 @@ void usage()
 {
     std::printf(
         "用法: ws [选项]\n"
+        "  不带参数                启动 Magpie 风格主窗口\n"
+        "  --tray                 直接驻留托盘\n"
+        "  --scale                直接放大（配合 --window）\n"
+        "  --ui-smoke <目录>      把 5 个页面 grab() 存成 PNG 后退出（验收用）\n"
         "  --window <id|标题片段>   指定目标窗（缺省自动挑活动/面积最大的可用窗口）\n"
         "  --chain \"A,B\"          覆盖默认效果链（如 \"Bilinear,CAS/CAS\"）\n"
         "  --set \"效果.参数=值\"    覆盖参数，可重复（如 \"CAS/CAS.sharpness=0.8\"）\n"
@@ -71,6 +82,10 @@ int main(int argc, char** argv)
     ws::installSignalHandlers();
 
     ws::Options options;
+    bool cliExplicit = false; //!< 出现任一原 CLI 选项 -> 走 runScaling（不启动界面）
+    bool scaleNow = false;
+    bool trayOnly = false;
+    QString smokeDir;
     const QStringList args = QCoreApplication::arguments();
     for (int i = 1; i < args.size(); ++i) {
         const QString arg = args.at(i);
@@ -90,6 +105,24 @@ int main(int argc, char** argv)
             options.list = true;
             continue;
         }
+        if (arg == QLatin1String("--scale")) {
+            scaleNow = true;
+            cliExplicit = true;
+            continue;
+        }
+        if (arg == QLatin1String("--tray")) {
+            trayOnly = true;
+            continue;
+        }
+        if (arg == QLatin1String("--ui-smoke")) {
+            QString value;
+            if (!next(&value) || value.trimmed().isEmpty()) {
+                std::fprintf(stderr, "ws: --ui-smoke 需要目录参数\n");
+                return 2;
+            }
+            smokeDir = value;
+            continue;
+        }
         if (arg == QLatin1String("--selftest")) {
             options.selftest = true;
             continue;
@@ -100,6 +133,7 @@ int main(int argc, char** argv)
         }
         if (arg == QLatin1String("--no-damage")) {
             options.noDamage = true;
+            cliExplicit = true;
             continue;
         }
         if (arg == QLatin1String("--window")) {
@@ -109,6 +143,7 @@ int main(int argc, char** argv)
                 return 2;
             }
             options.window = value;
+            cliExplicit = true;
             continue;
         }
         if (arg == QLatin1String("--chain")) {
@@ -118,6 +153,7 @@ int main(int argc, char** argv)
                 return 2;
             }
             options.chain = value;
+            cliExplicit = true;
             continue;
         }
         if (arg == QLatin1String("--set")) {
@@ -127,6 +163,7 @@ int main(int argc, char** argv)
                 return 2;
             }
             options.sets.append(value);
+            cliExplicit = true;
             continue;
         }
         if (arg == QLatin1String("--hud")) {
@@ -135,6 +172,7 @@ int main(int argc, char** argv)
                 std::fprintf(stderr, "ws: --hud 只接受 on/off\n");
                 return 2;
             }
+            cliExplicit = true;
             continue;
         }
         if (arg == QLatin1String("--seconds")) {
@@ -149,6 +187,7 @@ int main(int argc, char** argv)
                 std::fprintf(stderr, "ws: --seconds 必须是正整数\n");
                 return 2;
             }
+            cliExplicit = true;
             continue;
         }
 
@@ -157,14 +196,19 @@ int main(int argc, char** argv)
         return 2;
     }
 
+    // 只有 CLI 路径才读 legacy 配置：GUI 路径由 src/core/settings 独占 config.json，
+    // 否则首次运行会被旧 schema 抢先写盘。
     ws::Config config;
-    QString configError;
-    ws::loadConfig(&config, &configError);
-    if (!configError.isEmpty()) {
-        std::fprintf(stderr, "ws: %s\n", configError.toUtf8().constData());
+    const bool needLegacyConfig = options.dumpConfig || options.selftest || cliExplicit;
+    if (needLegacyConfig) {
+        QString configError;
+        ws::loadConfig(&config, &configError);
+        if (!configError.isEmpty()) {
+            std::fprintf(stderr, "ws: %s\n", configError.toUtf8().constData());
+        }
     }
 
-    if (!options.chain.isEmpty()) {
+    if (needLegacyConfig && !options.chain.isEmpty()) {
         QVector<ws::ChainEntry> chain;
         QString error;
         if (!ws::parseChainList(options.chain, &chain, &error)) {
@@ -174,15 +218,17 @@ int main(int argc, char** argv)
         config.chain = chain;
     }
 
-    for (const QString& set : options.sets) {
-        QString error;
-        if (!ws::applyParameterSet(set, &config.chain, &error)) {
-            std::fprintf(stderr, "ws: --set %s：%s\n", set.toUtf8().constData(),
-                         error.toUtf8().constData());
-        }
-        for (ws::Mode& mode : config.modes) {
-            QString modeError;
-            ws::applyParameterSet(set, &mode.chain, &modeError);
+    if (needLegacyConfig) {
+        for (const QString& set : options.sets) {
+            QString error;
+            if (!ws::applyParameterSet(set, &config.chain, &error)) {
+                std::fprintf(stderr, "ws: --set %s：%s\n", set.toUtf8().constData(),
+                             error.toUtf8().constData());
+            }
+            for (ws::Mode& mode : config.modes) {
+                QString modeError;
+                ws::applyParameterSet(set, &mode.chain, &modeError);
+            }
         }
     }
 
@@ -194,5 +240,30 @@ int main(int argc, char** argv)
     if (options.list) {
         return ws::runList();
     }
-    return options.selftest ? ws::runSelftest(options, config) : ws::runScaling(options, config);
+    if (!smokeDir.isEmpty()) {
+        return ws::ui::runUiSmoke(smokeDir);
+    }
+    if (options.selftest) {
+        return ws::runSelftest(options, config);
+    }
+    if (cliExplicit || scaleNow) {
+        return ws::runScaling(options, config);
+    }
+
+    // 不带参数 / --tray：启动界面（--tray 只驻留托盘）。
+    ws::ui::MainWindow window;
+    window.setTrayForced(trayOnly);
+    if (!trayOnly) {
+        window.showMainWindow();
+    }
+    // installSignalHandlers 只置退出标志（原来由 runScaling 的守卫定时器消费）；
+    // 界面模式必须自己轮询，否则 Ctrl-C / SIGTERM 停不下进程。
+    QTimer guard;
+    QObject::connect(&guard, &QTimer::timeout, &app, [&app] {
+        if (ws::quitRequested()) {
+            app.quit();
+        }
+    });
+    guard.start(150);
+    return app.exec();
 }

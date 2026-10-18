@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(windowScaling VERSION 0.3.0 LANGUAGES CXX)
+project(windowScaling VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -129,6 +129,31 @@ add_executable(ws
     src/p0/injector.cpp
     src/capture.h
     src/capture.cpp
+    # v0.4 M5/M6：Magpie 风格配置模型 + Qt6 Widgets 界面
+    src/core/settings/settings.h
+    src/core/settings/settings.cpp
+    src/core/settings/profile_matcher.h
+    src/core/settings/profile_matcher.cpp
+    src/ui/ui_strings.h
+    src/ui/ui_strings.cpp
+    src/ui/theme.h
+    src/ui/theme.cpp
+    src/ui/widgets.h
+    src/ui/widgets.cpp
+    src/ui/effect_catalog.h
+    src/ui/effect_catalog.cpp
+    src/ui/pages.h
+    src/ui/home_page.cpp
+    src/ui/scaling_modes_page.cpp
+    src/ui/profile_page.cpp
+    src/ui/settings_page.cpp
+    src/ui/about_page.cpp
+    src/ui/scaling_controller.h
+    src/ui/scaling_controller.cpp
+    src/ui/main_window.h
+    src/ui/main_window.cpp
+    src/ui/ui_smoke.h
+    src/ui/ui_smoke.cpp
 )
 
 target_include_directories(ws PRIVATE
@@ -136,10 +161,13 @@ target_include_directories(ws PRIVATE
     src/p0
     src/core/host
     src/core/capture
+    src/core/settings
+    src/ui
     ${X11_INCLUDE_DIRS}
 )
 
 target_compile_options(ws PRIVATE -Wall -Wextra)
+target_compile_definitions(ws PRIVATE WSCALING_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(ws PRIVATE
     magpiefx

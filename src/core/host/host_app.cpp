@@ -294,6 +294,11 @@ private:
 
 } // namespace
 
+unsigned long pickTargetWindow(X11CaptureEngine& capture)
+{
+    return autoPickWindow(capture);
+}
+
 void installSignalHandlers()
 {
     std::signal(SIGINT, handleQuitSignal);

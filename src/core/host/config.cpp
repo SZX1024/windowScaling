@@ -75,6 +75,53 @@ Mode modeFromJson(const QJsonObject& object, bool* ok)
     return mode;
 }
 
+QVector<ChainEntry> guiChain(const QJsonValue& value)
+{
+    QVector<ChainEntry> chain;
+    for (const QJsonValue& item : value.toArray()) {
+        if (!item.isObject()) {
+            continue;
+        }
+        const QJsonObject object = item.toObject();
+        ChainEntry entry;
+        entry.effect = object.value(QStringLiteral("effect")).toString().trimmed();
+        const QJsonObject params = object.value(QStringLiteral("params")).toObject();
+        for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
+            entry.params.insert(it.key(), it.value().toDouble());
+        }
+        if (!entry.effect.isEmpty()) {
+            chain.append(entry);
+        }
+    }
+    return chain;
+}
+
+//! v0.4 GUI 写的 config.json（scalingModes/profiles schema）-> legacy 视图，
+//! 让 --dump-config 与 --selftest 反映界面里真实配置。
+void applyGuiSchema(const QJsonObject& root, Config* config)
+{
+    const QVector<ChainEntry> chain = guiChain(root.value(QStringLiteral("chain")));
+    if (!chain.isEmpty()) {
+        config->chain = chain;
+    }
+    QVector<Mode> modes;
+    for (const QJsonValue& item : root.value(QStringLiteral("scalingModes")).toArray()) {
+        if (!item.isObject()) {
+            continue;
+        }
+        const QJsonObject object = item.toObject();
+        Mode mode;
+        mode.name = object.value(QStringLiteral("name")).toString().trimmed();
+        mode.chain = guiChain(object.value(QStringLiteral("effects")));
+        if (!mode.name.isEmpty() && !mode.chain.isEmpty()) {
+            modes.append(mode);
+        }
+    }
+    if (!modes.isEmpty()) {
+        config->modes = modes;
+    }
+}
+
 } // namespace
 
 QString configFilePath()
@@ -150,6 +197,12 @@ bool loadConfig(Config* out, QString* error)
     }
 
     const QJsonObject root = document.object();
+    if (root.contains(QStringLiteral("scalingModes"))) {
+        applyGuiSchema(root, &config);
+        *out = config;
+        return true;
+    }
+
     QString chainError;
     QVector<ChainEntry> chain;
     if (chainFromJson(root.value(QStringLiteral("chain")), &chain, &chainError) && !chain.isEmpty()) {

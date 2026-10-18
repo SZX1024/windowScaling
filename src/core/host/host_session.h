@@ -36,6 +36,9 @@ public:
 
     bool start(const Setup& setup, QString* error);
     void stop();
+
+    //! Esc / 目标窗口消失时是否直接退出进程。CLI 缺省 true；GUI 置 false 后改为发 stopRequested。
+    void setQuitOnEscape(bool on) { m_quitOnEscape = on; }
     //! 关闭并销毁放大窗口（自检里用来验证"无残留窗口"）。
     void closeOverlay();
 
@@ -60,6 +63,8 @@ signals:
     void chainChanged(const QString& modeName, const QString& chainName);
     void scaleModeChanged(const QString& scaleMode);
     void targetLost();
+    //! quitOnEscape == false 时，Esc / 目标消失改发此信号（GUI 收起来并回到主窗口）。
+    void stopRequested();
 
 private slots:
     void checkTarget();
@@ -86,6 +91,7 @@ private:
     unsigned long m_overlayId = 0;
     bool m_running = false;
     bool m_stopped = false;
+    bool m_quitOnEscape = true;
     bool m_keysGrabbed = false;
     int m_grabError = 0;
     int m_hotkeyError = 0;

@@ -111,7 +111,13 @@ bool HostSession::start(const Setup& setup, QString* error)
                          }
                      });
 
-    QObject::connect(m_injector.get(), &Injector::escPressed, qApp, &QCoreApplication::quit);
+    QObject::connect(m_injector.get(), &Injector::escPressed, this, [this] {
+        if (m_quitOnEscape) {
+            QCoreApplication::quit();
+        } else {
+            emit stopRequested();
+        }
+    });
     QObject::connect(m_injector.get(), &Injector::hudToggleRequested, this,
                      &HostSession::toggleHud);
     QObject::connect(m_hotkeys.get(), &Hotkeys::modeCycled, this, &HostSession::cycleMode);
@@ -186,7 +192,11 @@ void HostSession::checkTarget()
     if (!m_source->isTargetAlive()) {
         m_running = false;
         emit targetLost();
-        QCoreApplication::quit();
+        if (m_quitOnEscape) {
+            QCoreApplication::quit();
+        } else {
+            emit stopRequested();
+        }
     }
 }
 
