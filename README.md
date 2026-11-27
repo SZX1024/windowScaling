@@ -1,8 +1,10 @@
 # windowScaling
 
+![windowScaling](docs/windowScaling-cover.svg)
+
 面向 Linux（KDE Plasma 6 / Wayland + XWayland）的独立窗口超分辨率放大工具，灵感与语义对标 Windows 原版 [Blinue/Magpie](https://github.com/Blinue/Magpie)，重点面向 **Galgame / 视觉小说 / 二次元窗口**（Wine / Proton / XWayland 或原生 X11 窗口）。
 
-> 当前主程序：`bin/ws`（v0.4.0，分支 `v0.4-magpie`）。  
+> 当前主程序：`bin/ws`（v0.4.0）。  
 > 旧版 v0.3 代码已归档至 `legacy/v03/` 并移出构建；P0 最小原型保留为 `bin/p0-scaling`。
 
 ---
