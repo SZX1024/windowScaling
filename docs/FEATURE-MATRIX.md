@@ -101,30 +101,30 @@
 
 ## G. 效果库差距（最直观的"不够像 Magpie"）
 
-原版 117 个效果，本仓 4 个。按 Galgame 收益排序的移植优先级建议：
+原版 117 个效果，本仓已内置 **34 个**（`Bilinear` / `Bicubic` / `CAS/CAS` / `Deband` / `Lanczos` + 由 `tools/hlsl2glsl.py` 移植的 `Anime4K` 18 个、`CuNNy2` 9 个、`FSR` 2 个）。剩余未移植效果按 Galgame 收益排序：
 
-| 优先 | 效果族 | 数量 | 说明 |
+| 优先 | 效果族 | 数量 | 状态 / 说明 |
 |---|---|---|---|
-| P0 | Anime4K Restore（S/M/L/UL/VL + Soft 系列） | 10 | 线条修复，galgame 立绘/描边收益最大 |
-| P0 | Anime4K Upscale（S/L/UL/VL + Denoise 变体） | 8 | 放大主算法 |
-| P0 | CuNNy2（4x12/4x16/4x24/veryfast…） | 9 | 原版「CuNNy」配方用的就是 `CuNNy2\CuNNy-4x12-NVL` |
-| P0 | FSR（EASU + RCAS） | 2 | 通用放大 + 锐化 |
-| P1 | Anime4K Thin_HQ / Denoise_Bilateral ×3 | 4 | 线条细化与降噪 |
-| P1 | Sharpen（LCAS/AdaptiveSharpen/FineSharp/LumaSharpen） | 4 | |
-| P1 | FXAA（3 档）／SMAA（4 档，需 AreaTex/SearchTex） | 7 | |
-| P2 | xBRZ（2x~6x + Freescale） | 7 | 像素游戏 |
-| P2 | CRT（Easymode/Geom/Hyllian/Lottes/GTU） | 5 | |
-| P2 | RAVU（26）/ NNEDI3（10）/ NIS（2） | 38 | 移植成本高、galgame 收益低 |
+| P0 | Anime4K Restore（S/M/L/UL/VL + Soft 系列） | 10 | ✅ 已移植 |
+| P0 | Anime4K Upscale（S/L/UL/VL + Denoise 变体） | 8 | ✅ 已移植 |
+| P0 | CuNNy2（4x12/4x16/4x24/veryfast…） | 9 | ✅ 已移植（原版「CuNNy」配方使用 `CuNNy2/CuNNy-4x12-NVL`） |
+| P0 | FSR（EASU + RCAS） | 2 | ✅ 已移植 |
+| P1 | Anime4K Thin_HQ / Denoise_Bilateral ×3 | 4 | ⛔ 未移植（线条细化与降噪） |
+| P1 | Sharpen（LCAS/AdaptiveSharpen/FineSharp/LumaSharpen） | 4 | ⛔ 未移植 |
+| P1 | FXAA（3 档）／SMAA（4 档，需 AreaTex/SearchTex） | 7 | ⛔ 未移植 |
+| P2 | xBRZ（2x~6x + Freescale） | 7 | ⛔ 未移植（像素游戏） |
+| P2 | CRT（Easymode/Geom/Hyllian/Lottes/GTU） | 5 | ⛔ 未移植 |
+| P2 | RAVU（26）/ NNEDI3（10）/ NIS（2） | 38 | ⛔ 未移植（移植成本高、galgame 收益低） |
 
 ---
 
 ## H. 未实现清单（按建议优先级）
 
-1. **真实输入层**（穿透 + XI2 原始位移 + 指针搬移 + 自绘光标）—— 修 BUG-001/002，并顺带支持多点触控。
-2. **效果库移植**：先做 Anime4K（18 个）+ CuNNy2（9 个）+ FSR（2 个），这 29 个覆盖 90% galgame 场景。
-3. **前台自动缩放改为配置开关**（现在被环境变量挡住）。
-4. **光标相关 4 项**（缩放系数/插值/自动隐藏/速度补偿）—— 需要先有自绘光标。
-5. **最终呈现 Stretch 模式**（一行枚举 + destRect 分支）。
+1. **输入层稳定性增强**（解决 BUG-001/002，并支持多点触控；portal EIS 方案已验证但因需系统弹窗授权按用户决定撤回，见 `docs/INPUT-CHANNEL-PROBE.md`）。
+2. **剩余效果库移植**：P1 组（`Anime4K_Thin_HQ` / `Denoise_Bilateral` / `Sharpen` / `FXAA` / `SMAA`）与 P2 组（`xBRZ` / `CRT` 等）。
+3. **前台自动缩放改为配置开关**（当前被 `WS_AUTO_SCALE=1` 环境变量挡住）。
+4. **光标相关 4 项**（缩放系数/插值/自动隐藏/速度补偿）—— 需先引入自绘光标。
+5. **最终呈现 Stretch 模式**（`ScaleMode::Stretch` + `destRect` 分支）。
 6. **多显示器**（按目标窗所在屏输出）。
 7. **效果编译缓存**（磁盘缓存，冷启动提速）。
 8. **日志落盘 + 轮转**；**单实例**；**截图导出中间 pass**；**效果导入/导出**。
