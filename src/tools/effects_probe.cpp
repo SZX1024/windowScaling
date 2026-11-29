@@ -9,6 +9,7 @@
 #include "pipeline.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
@@ -16,13 +17,18 @@
 #include <QOpenGLFunctions_4_3_Core>
 #include <QOpenGLVersionFunctionsFactory>
 #include <QOffscreenSurface>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QString>
 #include <QStringList>
 #include <QSizeF>
 #include <QSurfaceFormat>
 #include <QTextStream>
+#include <QThread>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 using namespace magpiefx;
 
@@ -44,8 +50,9 @@ void usage()
     out() << "用法:\n"
           << "  effects-probe --list [dir]\n"
           << "  effects-probe --check <name>\n"
-          << "  effects-probe --run \"Bilinear,CAS/CAS\" [--size 1280x720] [--scale 2] [--out /tmp/out.png]\n"
-          << "                 [--params <name> --set k=v ...]\n";
+          << "  effects-probe --check-all [--jobs N]\n"
+          << "  effects-probe --run \"Bilinear,CAS/CAS\" [--input-size 640x360] [--size 1280x720] [--scale 2] [--out /tmp/out.png]\n"
+          << "                 [--params <name> --set k=v ...] [--inline-params] [--dump-passes <dir>] [--dds]\n";
     out().flush();
 }
 
@@ -53,10 +60,20 @@ struct Options {
     bool list = false;
     QString listDir;
     QString check;
+    bool checkAll = false;
+    int jobs = 0;
+    int shardIndex = -1;
+    int shardTotal = 0;
+    int minKb = 0;
+    int maxKb = 0;
     bool run = false;
     QString chain;
+    QSize inputSize = QSize(640, 360);
     QSize size = QSize(1280, 720);
     QString outPath;
+    QString dumpPassesDir;
+    bool dumpDds = false;
+    bool inlineParams = false;
     QString paramsEffect;
     QVector<QPair<QString, double>> sets;
     QSizeF scale = QSizeF(1.0, 1.0);
@@ -239,6 +256,258 @@ int doCheck(QOpenGLFunctions_4_3_Core* gl, const Options& options)
     return failed == 0 ? 0 : 1;
 }
 
+int doCheckAll(QOpenGLFunctions_4_3_Core* gl, int shardIndex = -1, int shardTotal = 0,
+               int minKb = 0, int maxKb = 0)
+{
+    QVector<EffectEntry> catalog = scanDefaultDirectories();
+    const qint64 minBytes = static_cast<qint64>(minKb) * 1024;
+    const qint64 maxBytes = static_cast<qint64>(maxKb) * 1024;
+    if (minBytes > 0 || maxBytes > 0) {
+        QVector<EffectEntry> filtered;
+        filtered.reserve(catalog.size());
+        for (const EffectEntry& entry : catalog) {
+            const qint64 bytes = QFileInfo(entry.path).size();
+            if (minBytes > 0 && bytes < minBytes) {
+                continue;
+            }
+            if (maxBytes > 0 && bytes > maxBytes) {
+                continue;
+            }
+            filtered.append(entry);
+        }
+        catalog = filtered;
+    }
+    if (shardTotal > 0) {
+        // 按文件大小升序重排后轮询分片，让中/小着色器先完成且均衡分配大着色器。
+        std::sort(catalog.begin(), catalog.end(), [](const EffectEntry& a, const EffectEntry& b) {
+            const qint64 sa = QFileInfo(a.path).size();
+            const qint64 sb = QFileInfo(b.path).size();
+            if (sa != sb) {
+                return sa < sb;
+            }
+            return a.name < b.name;
+        });
+    }
+    int passed = 0;
+    int failed = 0;
+    for (int i = 0; i < catalog.size(); ++i) {
+        if (shardTotal > 0 && (i % shardTotal) != shardIndex) {
+            continue;
+        }
+        const EffectEntry& entry = catalog.at(i);
+        EffectDesc desc;
+        ParseResult parse;
+        loadEffect(entry, &desc, &parse);
+        if (!parse.ok) {
+            ++failed;
+            out() << "[FAIL] " << entry.name << " 解析失败: " << parse.toString() << "\n";
+            out().flush();
+            continue;
+        }
+        const CompiledEffect compiled = compileEffect(gl, desc, false);
+        const bool ok = compiled.ok();
+        if (ok) {
+            ++passed;
+            out() << "[OK]   " << entry.name << "\n";
+        } else {
+            ++failed;
+            out() << "[FAIL] " << entry.name << " 编译失败:\n";
+            for (const CompileError& error : compiled.errors) {
+                out() << "  pass " << error.passIndex << ": " << error.log << "\n";
+            }
+        }
+        out().flush();
+        CompiledEffect mutableCompiled = compiled;
+        releasePrograms(gl, &mutableCompiled);
+    }
+    if (shardTotal <= 0) {
+        out() << "check-all: " << passed << " 通过, " << failed << " 失败 (共 " << catalog.size() << " 个)\n";
+        out().flush();
+    } else {
+        out() << "shard " << shardIndex << "/" << shardTotal << ": " << passed << " 通过, "
+              << failed << " 失败\n";
+        out().flush();
+    }
+    return failed == 0 ? 0 : 1;
+}
+
+int doCheckAllParallel(int jobs, int minKb = 0, int maxKb = 0)
+{
+    QVector<EffectEntry> catalog = scanDefaultDirectories();
+    const qint64 minBytes = static_cast<qint64>(minKb) * 1024;
+    const qint64 maxBytes = static_cast<qint64>(maxKb) * 1024;
+    if (minBytes > 0 || maxBytes > 0) {
+        QVector<EffectEntry> filtered;
+        filtered.reserve(catalog.size());
+        for (const EffectEntry& entry : catalog) {
+            const qint64 bytes = QFileInfo(entry.path).size();
+            if (minBytes > 0 && bytes < minBytes) {
+                continue;
+            }
+            if (maxBytes > 0 && bytes > maxBytes) {
+                continue;
+            }
+            filtered.append(entry);
+        }
+        catalog = filtered;
+    }
+    if (catalog.isEmpty()) {
+        out() << "check-all: 0 通过, 0 失败 (共 0 个)\n";
+        out().flush();
+        return 0;
+    }
+    const int totalEffects = catalog.size();
+    const int workers = qBound(1, jobs, qMin(16, totalEffects));
+    const QString exe = QCoreApplication::applicationFilePath();
+
+    QProcessEnvironment workerEnv = QProcessEnvironment::systemEnvironment();
+    if (workers > 1 && !workerEnv.contains(QStringLiteral("WSCALING_COMPILER_THREADS"))) {
+        // 多进程分片时限制每进程驱动编译线程为 1，避免 16 进程各开满线程导致 256 线程争抢。
+        workerEnv.insert(QStringLiteral("WSCALING_COMPILER_THREADS"), QStringLiteral("1"));
+    }
+
+    QVector<QProcess*> procs;
+    QVector<QByteArray> lineBuffers;
+    QVector<QStringList> failBlocks;
+    QVector<bool> finished;
+    QVector<bool> sawExplicitFailure;
+    procs.reserve(workers);
+    lineBuffers.resize(workers);
+    failBlocks.resize(workers);
+    finished.fill(false, workers);
+    sawExplicitFailure.fill(false, workers);
+
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+
+    for (int k = 0; k < workers; ++k) {
+        auto* proc = new QProcess();
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+        proc->setProcessEnvironment(workerEnv);
+        QStringList args{QStringLiteral("--check-all"),
+                         QStringLiteral("--check-shard"),
+                         QStringLiteral("%1/%2").arg(k).arg(workers)};
+        if (minKb > 0) {
+            args << QStringLiteral("--min-kb") << QString::number(minKb);
+        }
+        if (maxKb > 0) {
+            args << QStringLiteral("--max-kb") << QString::number(maxKb);
+        }
+        proc->start(exe, args);
+        procs.append(proc);
+    }
+
+    int totalPassed = 0;
+    int totalFailed = 0;
+    int doneCount = 0;
+
+    auto flushFailBlock = [&](int k) {
+        if (!failBlocks[k].isEmpty()) {
+            for (const QString& l : failBlocks[k]) {
+                out() << l << "\n";
+            }
+            failBlocks[k].clear();
+        }
+    };
+
+    auto processLine = [&](int k, const QString& rawLine) {
+        const QString line = rawLine.endsWith(QLatin1Char('\r'))
+                                 ? rawLine.left(rawLine.size() - 1)
+                                 : rawLine;
+        if (line.startsWith(QLatin1String("[OK]"))) {
+            flushFailBlock(k);
+            ++totalPassed;
+            ++doneCount;
+            out() << QStringLiteral("[%1/%2] %3\n").arg(doneCount, 3).arg(totalEffects).arg(line);
+            out().flush();
+        } else if (line.startsWith(QLatin1String("[FAIL]"))) {
+            flushFailBlock(k);
+            ++totalFailed;
+            ++doneCount;
+            sawExplicitFailure[k] = true;
+            failBlocks[k].append(line);
+        } else if (!failBlocks[k].isEmpty() && !line.startsWith(QLatin1String("shard "))) {
+            failBlocks[k].append(line);
+        } else if (line.startsWith(QLatin1String("shard "))) {
+            flushFailBlock(k);
+            out().flush();
+        }
+    };
+
+    auto drainWorker = [&](int k, bool atEof) {
+        const QByteArray chunk = procs[k]->readAllStandardOutput();
+        if (!chunk.isEmpty()) {
+            lineBuffers[k].append(chunk);
+        }
+        int nl = -1;
+        while ((nl = lineBuffers[k].indexOf('\n')) >= 0) {
+            const QByteArray raw = lineBuffers[k].left(nl);
+            lineBuffers[k].remove(0, nl + 1);
+            processLine(k, QString::fromUtf8(raw));
+        }
+        if (atEof && !lineBuffers[k].isEmpty()) {
+            processLine(k, QString::fromUtf8(lineBuffers[k]));
+            lineBuffers[k].clear();
+        }
+        if (atEof) {
+            flushFailBlock(k);
+            out().flush();
+        }
+    };
+
+    const qint64 workerTimeoutMs = 300000;
+    int alive = workers;
+    while (alive > 0) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 25);
+        bool progressed = false;
+        const bool timedOut = totalTimer.elapsed() > workerTimeoutMs;
+        for (int k = 0; k < workers; ++k) {
+            if (finished[k]) {
+                continue;
+            }
+            QProcess* proc = procs[k];
+            // 无主事件循环时必须主动 waitForReadyRead / waitForFinished(0) 才能收割管道和退出状态。
+            proc->waitForReadyRead(0);
+            if (proc->bytesAvailable() > 0) {
+                drainWorker(k, false);
+                progressed = true;
+            }
+            if (proc->state() == QProcess::NotRunning || proc->waitForFinished(0)) {
+                drainWorker(k, true);
+                if (proc->exitStatus() != QProcess::NormalExit ||
+                    (proc->exitCode() != 0 && !sawExplicitFailure[k])) {
+                    ++totalFailed;
+                    out() << "[FAIL] shard " << k << " 异常退出 code=" << proc->exitCode() << "\n";
+                    out().flush();
+                }
+                finished[k] = true;
+                --alive;
+                progressed = true;
+            } else if (timedOut) {
+                proc->kill();
+                proc->waitForFinished(3000);
+                drainWorker(k, true);
+                ++totalFailed;
+                out() << "[FAIL] shard " << k << " 超时被终止 (" << (workerTimeoutMs / 1000) << "s)\n";
+                out().flush();
+                finished[k] = true;
+                --alive;
+                progressed = true;
+            }
+        }
+        if (!progressed && alive > 0) {
+            QThread::msleep(25);
+        }
+    }
+
+    qDeleteAll(procs);
+    out() << "check-all (" << workers << " 并发, "
+          << QString::number(totalTimer.elapsed() / 1000.0, 'f', 1) << "s): "
+          << totalPassed << " 通过, " << totalFailed << " 失败 (共 " << totalEffects << " 个)\n";
+    out().flush();
+    return totalFailed == 0 ? 0 : 1;
+}
+
 QImage makeInputImage(int width, int height)
 {
     QImage image(width, height, QImage::Format_RGBA8888);
@@ -315,17 +584,20 @@ struct RunResult {
     QSize outputSize;
     QVector<EffectStage> stages;
     QVector<EffectPassTiming> timings;
+    QVector<PassCapture> passes;
     QStringList errors;
 };
 
 RunResult executeChain(QOpenGLFunctions_4_3_Core* gl, const QVector<EffectOption>& chain,
-                       const QSize& rendererSize, unsigned int inputTexture, const QSize& inputSize)
+                       const QSize& rendererSize, unsigned int inputTexture, const QSize& inputSize,
+                       bool inlineParams = false, bool capturePasses = false)
 {
     RunResult result;
     Pipeline pipeline;
     pipeline.setCatalog(scanDefaultDirectories());
     pipeline.setRendererSize(rendererSize);
     pipeline.setFullscreen(true);
+    pipeline.setInlineParams(inlineParams);
     if (!pipeline.setChain(chain)) {
         result.errors = pipeline.errors();
         return result;
@@ -339,6 +611,10 @@ RunResult executeChain(QOpenGLFunctions_4_3_Core* gl, const QVector<EffectOption
         }
         gl->glFinish();
         pipeline.pollTimings();
+    }
+
+    if (capturePasses) {
+        pipeline.capturePassOutputs(gl, inputTexture, inputSize, &result.passes);
     }
 
     result.ok = true;
@@ -373,7 +649,9 @@ void printRun(RunResult& result)
     for (const EffectStage& stage : result.stages) {
         out() << "[stage] " << QString(stage.name).leftJustified(18)
               << " " << sizeText(stage.inputSize) << " -> " << sizeText(stage.outputSize)
-              << "  (" << stage.passCount << " pass" << (stage.injected ? ", 自动追加" : "") << ")\n";
+              << "  (" << stage.passCount << " pass"
+              << (stage.fp16 ? ", FP16" : "")
+              << (stage.injected ? ", 自动追加" : "") << ")\n";
     }
     if (result.timings.isEmpty()) {
         out() << "[timing] (GL_TIME_ELAPSED 不可用或尚未采集)\n";
@@ -381,16 +659,22 @@ void printRun(RunResult& result)
         if (result.syncTiming) {
             out() << "[timing] 说明: 软件渲染器下 GL 查询时间戳无法归属通道，此处为逐通道 glFinish 实测\n";
         }
+        double totalMs = 0.0;
         for (const EffectPassTiming& timing : result.timings) {
+            totalMs += timing.ms;
             out() << "[timing] " << QString(timing.effect).leftJustified(18) << " pass "
                   << timing.pass << ": " << QString::number(timing.ms, 'f', 3) << " ms\n";
+        }
+        if (totalMs > 0.0) {
+            out() << "[timing] 合计: " << QString::number(totalMs, 'f', 3) << " ms (理论上限 "
+                  << QString::number(1000.0 / totalMs, 'f', 1) << " fps)\n";
         }
     }
 }
 
 int doRun(QOpenGLFunctions_4_3_Core* gl, const Options& options)
 {
-    const QSize inputSize(640, 360);
+    const QSize inputSize = options.inputSize;
     const QImage inputImage = makeInputImage(inputSize.width(), inputSize.height());
     const unsigned int inputTexture = uploadTexture(gl, inputImage);
 
@@ -407,7 +691,9 @@ int doRun(QOpenGLFunctions_4_3_Core* gl, const Options& options)
     out() << "[gl] " << reinterpret_cast<const char*>(gl->glGetString(GL_RENDERER)) << " / "
           << reinterpret_cast<const char*>(gl->glGetString(GL_VERSION)) << "\n";
 
-    RunResult baseline = executeChain(gl, chain, options.size, inputTexture, inputSize);
+    const bool capturePasses = !options.dumpPassesDir.isEmpty();
+    RunResult baseline = executeChain(gl, chain, options.size, inputTexture, inputSize,
+                                      options.inlineParams, capturePasses && options.paramsEffect.isEmpty());
     if (!baseline.ok) {
         out() << "错误: 效果链执行失败\n";
         for (const QString& error : baseline.errors) {
@@ -442,7 +728,8 @@ int doRun(QOpenGLFunctions_4_3_Core* gl, const Options& options)
             out() << "错误: 效果链中没有 '" << options.paramsEffect << "'\n";
             out().flush();
         } else {
-            altered = executeChain(gl, modified, options.size, inputTexture, inputSize);
+            altered = executeChain(gl, modified, options.size, inputTexture, inputSize,
+                                     options.inlineParams, capturePasses);
             if (!altered.ok) {
                 out() << "错误: 带参数的效果链执行失败\n";
                 for (const QString& error : altered.errors) {
@@ -500,6 +787,53 @@ int doRun(QOpenGLFunctions_4_3_Core* gl, const Options& options)
         }
     }
 
+    if (!options.dumpPassesDir.isEmpty()) {
+        QDir().mkpath(options.dumpPassesDir);
+        for (int i = 0; i < selected.passes.size(); ++i) {
+            const PassCapture& cap = selected.passes.at(i);
+            QString fx = cap.effect;
+            fx.replace(QLatin1Char('/'), QLatin1Char('_'));
+            const QString stem = QStringLiteral("%1_%2_pass%3_%4")
+                                     .arg(i + 1, 2, 10, QLatin1Char('0'))
+                                     .arg(fx)
+                                     .arg(cap.pass)
+                                     .arg(cap.textureName);
+            const QString pngPath = QDir(options.dumpPassesDir).filePath(stem + QStringLiteral(".png"));
+            if (cap.image.save(pngPath, "PNG")) {
+                out() << "[pass-out] " << pngPath << " " << sizeText(cap.size) << "\n";
+            }
+            if (options.dumpDds) {
+                const QString ddsPath = QDir(options.dumpPassesDir).filePath(stem + QStringLiteral(".dds"));
+                const QImage rgba = cap.image.convertToFormat(QImage::Format_RGBA8888);
+                QFile ddsFile(ddsPath);
+                if (ddsFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    char hdr[128] = {0};
+                    std::memcpy(hdr, "DDS ", 4);
+                    auto put32 = [&hdr](int off, quint32 v) { std::memcpy(hdr + off, &v, 4); };
+                    put32(4, 124);
+                    put32(8, 0x0000100Fu);
+                    put32(12, quint32(rgba.height()));
+                    put32(16, quint32(rgba.width()));
+                    put32(20, quint32(rgba.width() * 4));
+                    put32(76, 32);
+                    put32(80, 0x00000041u);
+                    put32(88, 32);
+                    put32(92, 0x000000FFu);
+                    put32(96, 0x0000FF00u);
+                    put32(100, 0x00FF0000u);
+                    put32(104, 0xFF000000u);
+                    put32(108, 0x00001000u);
+                    ddsFile.write(hdr, 128);
+                    for (int y = 0; y < rgba.height(); ++y) {
+                        ddsFile.write(reinterpret_cast<const char*>(rgba.constScanLine(y)),
+                                      rgba.width() * 4);
+                    }
+                    out() << "[pass-dds] " << ddsPath << "\n";
+                }
+            }
+        }
+    }
+
     gl->glDeleteTextures(1, &inputTexture);
     out().flush();
     return 0;
@@ -533,6 +867,59 @@ int main(int argc, char** argv)
             }
             continue;
         }
+        if (arg == QLatin1String("--check-all")) {
+            options.checkAll = true;
+            continue;
+        }
+        if (arg == QLatin1String("--jobs") || arg == QLatin1String("-j")) {
+            QString value;
+            bool ok = false;
+            if (!next(&value) || (options.jobs = value.toInt(&ok)) <= 0 || !ok) {
+                out() << "错误: --jobs 需要正整数\n";
+                out().flush();
+                return 2;
+            }
+            continue;
+        }
+        if (arg == QLatin1String("--min-kb")) {
+            QString value;
+            bool ok = false;
+            if (!next(&value) || (options.minKb = value.toInt(&ok)) < 0 || !ok) {
+                out() << "错误: --min-kb 需要非负整数\n";
+                out().flush();
+                return 2;
+            }
+            continue;
+        }
+        if (arg == QLatin1String("--max-kb")) {
+            QString value;
+            bool ok = false;
+            if (!next(&value) || (options.maxKb = value.toInt(&ok)) <= 0 || !ok) {
+                out() << "错误: --max-kb 需要正整数\n";
+                out().flush();
+                return 2;
+            }
+            continue;
+        }
+        if (arg == QLatin1String("--check-shard")) {
+            QString value;
+            if (!next(&value)) {
+                return 2;
+            }
+            const QStringList parts = value.split(QLatin1Char('/'));
+            bool ok1 = false;
+            bool ok2 = false;
+            if (parts.size() != 2) {
+                return 2;
+            }
+            options.shardIndex = parts.at(0).toInt(&ok1);
+            options.shardTotal = parts.at(1).toInt(&ok2);
+            if (!ok1 || !ok2 || options.shardTotal <= 0 || options.shardIndex < 0
+                || options.shardIndex >= options.shardTotal) {
+                return 2;
+            }
+            continue;
+        }
         if (arg == QLatin1String("--check")) {
             QString value;
             if (!next(&value)) {
@@ -554,6 +941,15 @@ int main(int argc, char** argv)
             options.chain = value;
             continue;
         }
+        if (arg == QLatin1String("--input-size")) {
+            QString value;
+            if (!next(&value) || !parseSize(value, &options.inputSize)) {
+                out() << "错误: --input-size 需要 WxH\n";
+                out().flush();
+                return 2;
+            }
+            continue;
+        }
         if (arg == QLatin1String("--size")) {
             QString value;
             if (!next(&value) || !parseSize(value, &options.size)) {
@@ -571,6 +967,24 @@ int main(int argc, char** argv)
                 return 2;
             }
             options.outPath = value;
+            continue;
+        }
+        if (arg == QLatin1String("--dump-passes")) {
+            QString value;
+            if (!next(&value)) {
+                out() << "错误: --dump-passes 需要目录\n";
+                out().flush();
+                return 2;
+            }
+            options.dumpPassesDir = value;
+            continue;
+        }
+        if (arg == QLatin1String("--dds")) {
+            options.dumpDds = true;
+            continue;
+        }
+        if (arg == QLatin1String("--inline-params")) {
+            options.inlineParams = true;
             continue;
         }
         if (arg == QLatin1String("--scale")) {
@@ -639,6 +1053,12 @@ int main(int argc, char** argv)
     if (options.list) {
         return doList(options);
     }
+    if (options.checkAll && options.shardTotal <= 0) {
+        const int jobs = options.jobs > 0 ? options.jobs : qBound(1, QThread::idealThreadCount(), 16);
+        if (jobs > 1) {
+            return doCheckAllParallel(jobs, options.minKb, options.maxKb);
+        }
+    }
 
     QOpenGLContext context;
     QOffscreenSurface surface;
@@ -648,7 +1068,9 @@ int main(int argc, char** argv)
     }
 
     int rc = 0;
-    if (!options.check.isEmpty()) {
+    if (options.checkAll) {
+        rc = doCheckAll(gl, options.shardIndex, options.shardTotal, options.minKb, options.maxKb);
+    } else if (!options.check.isEmpty()) {
         rc = doCheck(gl, options);
     } else if (options.run) {
         rc = doRun(gl, options);

@@ -9,6 +9,9 @@
 //      [--hud on|off] [--no-damage] [--seconds N] [--list] [--selftest] [--dump-config]
 
 #include "config.h"
+#include "core/host/logger.h"
+#include "core/host/single_instance.h"
+#include "core/magpiefx/shader_cache.h"
 #include "core/settings/settings.h"
 #include "host_app.h"
 #include "state_guard.h"
@@ -44,12 +47,19 @@ void usage()
         "  --chain \"A,B\"          覆盖默认效果链（如 \"Bilinear,CAS/CAS\"）\n"
         "  --set \"效果.参数=值\"    覆盖参数，可重复（如 \"CAS/CAS.sharpness=0.8\"）\n"
         "  --hud on|off            初始 HUD 开关（缺省 on）\n"
+        "  --scale-mode <mode>     呈现缩放模式 fit|integer|stretch\n"
+        "  --multi-monitor <mode>  多屏策略 closest|intersected|all\n"
+        "  --3d-game-mode          3D 游戏模式（全屏/关工具栏/关重复帧检测）\n"
         "  --no-damage             关闭 XDamage 门控，回退定时抓取\n"
         "  --seconds N             运行 N 秒后自动退出\n"
+        "  --portable              启用便携模式（配置/缓存/日志随程序目录）\n"
+        "  --allow-multiple        允许启动多个实例\n"
+        "  --log-level <lvl>       日志级别 debug|info|warn|error\n"
+        "  --ipc <cmd>             向运行中的实例发送 IPC 命令并退出\n"
         "  --list                  列出可捕获窗口\n"
         "  --selftest              自建测试窗跑 3 秒自检\n"
         "  --dump-config           打印 config.json 生效内容（含 presetVersion/模式描述）并退出\n"
-        "热键: Esc 退出  F1 HUD  F2 循环缩放模式  F3 等比/整数\n");
+        "热键: Esc 退出  F1 HUD  F2 循环缩放模式  F3 等比/整数/拉伸\n");
     std::fflush(stdout);
 }
 
@@ -75,6 +85,11 @@ int main(int argc, char** argv)
 {
     // Qt(XCB) 也需要 XAUTHORITY；KWin/Wayland 会话里它常不在环境变量中。
     ensureXAuthority();
+    // 宿主窗口/捕获/输入全基于 X11 Window ID；Wayland 会话下默认走 xcb（尊重显式 QT_QPA_PLATFORM）。
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")
+        && !qEnvironmentVariableIsEmpty("DISPLAY")) {
+        qputenv("QT_QPA_PLATFORM", "xcb");
+    }
 
     QSurfaceFormat format;
     format.setRenderableType(QSurfaceFormat::OpenGL);
@@ -87,13 +102,6 @@ int main(int argc, char** argv)
     app.setApplicationName(QStringLiteral("ws"));
     app.setApplicationDisplayName(QStringLiteral("windowScaling ws"));
     ws::installSignalHandlers();
-
-    // DEBT-001：上一次放大若被 SIGKILL 打断，游戏窗口可能仍被压在 _NET_WM_STATE_BELOW 下。
-    // 这里在两条路径（GUI / CLI）之前先清掉残留，并把提示留给 GUI 显示一次。
-    const QString staleNotice = ws::cleanStaleActiveScaleState();
-    if (!staleNotice.isEmpty()) {
-        std::fprintf(stderr, "ws: %s\n", staleNotice.toUtf8().constData());
-    }
 
     ws::Options options;
     bool cliExplicit = false; //!< 出现任一原 CLI 选项 -> 走 runScaling（不启动界面）
@@ -204,6 +212,57 @@ int main(int argc, char** argv)
             cliExplicit = true;
             continue;
         }
+        if (arg == QLatin1String("--scale-mode")) {
+            QString value;
+            if (!next(&value)) {
+                std::fprintf(stderr, "ws: --scale-mode 需要 fit|integer|stretch\n");
+                return 2;
+            }
+            options.scaleMode = value;
+            cliExplicit = true;
+            continue;
+        }
+        if (arg == QLatin1String("--multi-monitor")) {
+            QString value;
+            if (!next(&value)) {
+                std::fprintf(stderr, "ws: --multi-monitor 需要 closest|intersected|all\n");
+                return 2;
+            }
+            options.multiMonitorMode = value;
+            cliExplicit = true;
+            continue;
+        }
+        if (arg == QLatin1String("--3d-game-mode")) {
+            options.game3DMode = true;
+            cliExplicit = true;
+            continue;
+        }
+        if (arg == QLatin1String("--portable")) {
+            options.portable = true;
+            continue;
+        }
+        if (arg == QLatin1String("--allow-multiple")) {
+            options.allowMultiple = true;
+            continue;
+        }
+        if (arg == QLatin1String("--log-level")) {
+            QString value;
+            if (!next(&value)) {
+                std::fprintf(stderr, "ws: --log-level 需要级别参数\n");
+                return 2;
+            }
+            options.logLevel = value;
+            continue;
+        }
+        if (arg == QLatin1String("--ipc")) {
+            QString value;
+            if (!next(&value)) {
+                std::fprintf(stderr, "ws: --ipc 需要命令参数\n");
+                return 2;
+            }
+            options.ipcCommand = value;
+            continue;
+        }
         if (arg == QLatin1String("--seconds")) {
             QString value;
             bool ok = false;
@@ -223,6 +282,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "ws: 未知参数 %s\n", arg.toUtf8().constData());
         usage();
         return 2;
+    }
+
+    if (options.portable) {
+        ws::settings::setPortableModeFlag(true);
     }
 
     // --dump-config 打印的就是 GUI 用的 config.json（settings schema）。
@@ -289,9 +352,39 @@ int main(int argc, char** argv)
     if (options.list) {
         return ws::runList();
     }
+
+    const QString portableCacheDir = ws::settings::portableShaderCacheDirectory();
+    if (!portableCacheDir.isEmpty()) {
+        magpiefx::ShaderCache::setCacheDirectoryOverride(portableCacheDir);
+    }
+    ws::Logger::init(ws::settings::logDirectory(), ws::Logger::levelFromName(options.logLevel));
+    struct LoggerGuard {
+        ~LoggerGuard() { ws::Logger::shutdown(); }
+    } loggerGuard;
+
+    if (!options.ipcCommand.isEmpty()) {
+        QString reply;
+        if (!ws::SingleInstance::sendCommand(ws::SingleInstance::defaultServerName(),
+                                             options.ipcCommand, &reply)) {
+            std::fprintf(stderr, "ws: 未找到运行中的实例（IPC 失败: %s）\n",
+                         options.ipcCommand.toUtf8().constData());
+            return 1;
+        }
+        std::printf("%s\n", reply.toUtf8().constData());
+        return 0;
+    }
+
     if (!smokeDir.isEmpty()) {
         return ws::ui::runUiSmoke(smokeDir);
     }
+
+    // DEBT-001：仅在真正进入放大会话/GUI 宿主前清理上次崩溃残留；
+    // 避开 --help / --dump-config / --list / --ipc / --ui-smoke 等只读或客户端命令。
+    const QString staleNotice = ws::cleanStaleActiveScaleState();
+    if (!staleNotice.isEmpty()) {
+        std::fprintf(stderr, "ws: %s\n", staleNotice.toUtf8().constData());
+    }
+
     if (options.selftest) {
         return ws::runSelftest(options, config);
     }
@@ -305,9 +398,60 @@ int main(int argc, char** argv)
         return ws::runScaling(options, config);
     }
 
+    ws::SingleInstance singleInstance;
+    if (!options.allowMultiple && !singleInstance.listen()) {
+        QString reply;
+        ws::SingleInstance::sendCommand(ws::SingleInstance::defaultServerName(),
+                                        QStringLiteral("SHOW"), &reply);
+        return 0;
+    }
+
     // 不带参数 / --tray：启动界面（--tray 只驻留托盘）。
     ws::ui::MainWindow window;
     window.setTrayForced(trayOnly);
+    if (singleInstance.isListening()) {
+        singleInstance.setCommandHandler([&window](const QString& cmd) -> QString {
+            const QString trimmed = cmd.trimmed();
+            const QString upper = trimmed.toUpper();
+            if (upper == QLatin1String("SHOW")) {
+                window.showMainWindow();
+                return QStringLiteral("OK");
+            }
+            if (upper == QLatin1String("STOP")) {
+                return window.stopScaling() ? QStringLiteral("OK") : QStringLiteral("NOT_SCALING");
+            }
+            if (upper == QLatin1String("TOGGLE_WINDOWED")) {
+                return window.toggleWindowed() ? QStringLiteral("OK") : QStringLiteral("ERR");
+            }
+            if (upper == QLatin1String("SCREENSHOT")) {
+                return window.takeScreenshotNow() ? QStringLiteral("OK") : QStringLiteral("ERR");
+            }
+            if (upper == QLatin1String("PASS_SCREENSHOTS")) {
+                return window.takePassScreenshotsNow().join(QLatin1Char('\n'));
+            }
+            if (upper == QLatin1String("STATUS")) {
+                return window.statusJson();
+            }
+            if (upper == QLatin1String("QUIT")) {
+                QCoreApplication::quit();
+                return QStringLiteral("OK");
+            }
+            if (upper.startsWith(QLatin1String("SCALE"))) {
+                unsigned long winId = 0;
+                const QString rest = trimmed.mid(5).trimmed();
+                if (!rest.isEmpty()) {
+                    bool ok = false;
+                    winId = rest.toULong(&ok, 0);
+                    if (!ok) {
+                        return QStringLiteral("ERR_BAD_WINDOW_ID");
+                    }
+                }
+                window.startScaling(winId);
+                return QStringLiteral("OK");
+            }
+            return QStringLiteral("ERR_UNKNOWN");
+        });
+    }
     if (!trayOnly) {
         window.showMainWindow();
     }

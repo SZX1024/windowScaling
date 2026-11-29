@@ -1,6 +1,7 @@
 #include "pages.h"
 
 #include "capture.h"
+#include "core/settings/profile_matcher.h"
 #include "ui_strings.h"
 #include "widgets.h"
 
@@ -32,6 +33,18 @@ HomePage::HomePage(ws::settings::AppSettings* settings, QWidget* parent)
     auto* frame = new PageFrame(text("home.title"), this);
     root->addWidget(frame);
 
+    if (!m_settings->firstRunCompleted) {
+        auto* welcome = new SettingsGroup(text("home.onboarding.title"), frame);
+        auto* dismiss = new QPushButton(text("home.onboarding.dismiss"), frame);
+        welcome->addCard(text("home.onboarding.heading"), text("home.onboarding.desc"), dismiss);
+        connect(dismiss, &QPushButton::clicked, this, [this, welcome] {
+            m_settings->firstRunCompleted = true;
+            welcome->hide();
+            emit settingsChanged();
+        });
+        frame->addWidget(welcome);
+    }
+
     // ---- 缩放 ----
     auto* scaleGroup = new SettingsGroup(text("home.group.scale"), frame);
 
@@ -41,11 +54,34 @@ HomePage::HomePage(ws::settings::AppSettings* settings, QWidget* parent)
     connect(refresh, &QPushButton::clicked, this, &HomePage::refreshWindows);
     scaleGroup->addCard(text("home.targetWindow"), QString(), rowOf({m_windowCombo, refresh}));
 
+    m_modeCombo = makeCombo(ws::settings::scalingModeNames(*m_settings), 0);
+    m_modeCombo->setMinimumWidth(260);
+    connect(m_windowCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { syncModeFromWindow(); });
+    connect(m_modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) {
+                const QString chosen = selectedMode();
+                if (chosen.isEmpty()) {
+                    return;
+                }
+                const int profileIdx = targetProfileIndex();
+                if (profileIdx >= 0 && profileIdx < m_settings->profiles.size()) {
+                    m_settings->profiles[profileIdx].scalingMode = chosen;
+                }
+                if (const ws::settings::ScalingMode* mode =
+                        ws::settings::scalingModeFor(*m_settings, chosen)) {
+                    m_settings->chain = mode->effects;
+                }
+                emit modeSelected(chosen);
+                emit settingsChanged();
+            });
+    scaleGroup->addCard(text("home.scalingMode"), text("home.scalingMode.desc"), m_modeCombo);
+
     auto* scaleNow = new QPushButton(text("home.scaleNow"), frame);
     scaleNow->setMinimumWidth(120);
     auto* stop = new QPushButton(text("home.stop"), frame);
     connect(scaleNow, &QPushButton::clicked, this, [this] {
-        emit scaleRequested(selectedWindow());
+        emit scaleRequested(selectedWindow(), selectedMode());
     });
     connect(stop, &QPushButton::clicked, this, &HomePage::stopRequested);
     scaleGroup->addCard(text("home.scaleNow"), text("home.scale.desc"), rowOf({scaleNow, stop}));
@@ -69,6 +105,13 @@ HomePage::HomePage(ws::settings::AppSettings* settings, QWidget* parent)
         emit settingsChanged();
     });
     activation->addCard(text("home.windowedShortcut"), QString(), windowed);
+
+    activation->addCard(text("home.autoScale"), text("home.autoScale.desc"),
+                        makeSwitch(m_settings->autoScaleEnabled, [this](bool on) {
+                            m_settings->autoScaleEnabled = on;
+                            emit autoScaleChanged(on);
+                            emit settingsChanged();
+                        }));
 
     m_timerSpin = new QSpinBox(frame);
     m_timerSpin->setRange(1, 5);
@@ -133,6 +176,7 @@ HomePage::HomePage(ws::settings::AppSettings* settings, QWidget* parent)
     advanced->addCard(text("home.allowMaximized"), text("home.allowMaximized.desc"),
                       makeSwitch(m_settings->allowScaleMaximized, [this](bool on) {
                           m_settings->allowScaleMaximized = on;
+                          refreshWindows();
                           emit settingsChanged();
                       }));
     advanced->addCard(text("home.keepScreenOn"), QString(),
@@ -170,6 +214,7 @@ HomePage::HomePage(ws::settings::AppSettings* settings, QWidget* parent)
     frame->addWidget(advanced);
 
     refreshWindows();
+    reloadModes();
 }
 
 void HomePage::refreshWindows()
@@ -182,12 +227,19 @@ void HomePage::refreshWindows()
     if (!capture.open(nullptr)) {
         return;
     }
-    const QSize screen = QGuiApplication::primaryScreen()->geometry().size();
+    const QSize screen = QGuiApplication::primaryScreen()
+                             ? QGuiApplication::primaryScreen()->geometry().size()
+                             : QSize(1920, 1080);
     for (const XWindowItem& window : capture.listWindows()) {
         if (!window.isViewable || window.width < 320 || window.height < 200) {
             continue;
         }
-        if (window.width >= screen.width() && window.height >= screen.height()) {
+        if (!m_settings->allowScaleMaximized
+            && window.width >= screen.width() && window.height >= screen.height()) {
+            continue;
+        }
+        const QString winClassLower = window.winClass.toLower();
+        if (winClassLower == QLatin1String("ws") || winClassLower == QLatin1String("windowscaling")) {
             continue;
         }
         QString title = window.title.trimmed();
@@ -224,6 +276,62 @@ unsigned long HomePage::selectedWindow() const
     return m_windowCombo->currentData().toULongLong();
 }
 
+QString HomePage::selectedMode() const
+{
+    return m_modeCombo ? m_modeCombo->currentText() : QString();
+}
+
+int HomePage::targetProfileIndex() const
+{
+    if (m_settings->profiles.isEmpty()) {
+        return -1;
+    }
+    const unsigned long winId = selectedWindow();
+    if (winId != 0) {
+        const ws::settings::WindowIdentity identity = ws::settings::queryWindowIdentity(winId);
+        const ws::settings::Profile& matched =
+            ws::settings::profileFor(*m_settings, identity.winClass, identity.processName);
+        for (int i = 0; i < m_settings->profiles.size(); ++i) {
+            if (&m_settings->profiles.at(i) == &matched) {
+                return i;
+            }
+        }
+    }
+    return 0;
+}
+
+void HomePage::syncModeFromWindow()
+{
+    if (!m_modeCombo) {
+        return;
+    }
+    const int idx = targetProfileIndex();
+    const QString wanted = (idx >= 0 && idx < m_settings->profiles.size())
+                               ? m_settings->profiles.at(idx).scalingMode
+                               : QString();
+    int row = m_modeCombo->findText(wanted);
+    if (row < 0 && m_modeCombo->count() > 0) {
+        row = 0;
+    }
+    m_modeCombo->blockSignals(true);
+    if (row >= 0) {
+        m_modeCombo->setCurrentIndex(row);
+    }
+    m_modeCombo->blockSignals(false);
+}
+
+void HomePage::reloadModes()
+{
+    if (!m_modeCombo) {
+        return;
+    }
+    m_modeCombo->blockSignals(true);
+    m_modeCombo->clear();
+    m_modeCombo->addItems(ws::settings::scalingModeNames(*m_settings));
+    m_modeCombo->blockSignals(false);
+    syncModeFromWindow();
+}
+
 void HomePage::startCountdown()
 {
     if (m_countdown->isActive()) {
@@ -248,7 +356,7 @@ void HomePage::tickCountdown()
     m_countdown->stop();
     m_timerButton->setText(text("home.timer.start"));
     m_timerLabel->setText(text("home.timer.ready"));
-    emit scaleRequested(selectedWindow());
+    emit scaleRequested(selectedWindow(), selectedMode());
 }
 
 } // namespace ws::ui

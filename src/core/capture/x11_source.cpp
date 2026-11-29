@@ -197,6 +197,10 @@ struct X11Source::Impl {
     bool needFull = true;
     QRect geometry;
     QMargins crop; //!< GAP-003：源窗口子矩形（左/上/右/下像素）
+    bool captureTitleBar = false;
+    QPoint clientOffset;
+    X11Source::DuplicateFrameMode duplicateMode = X11Source::DuplicateFrameMode::Dynamic;
+    QImage prevFrame;
     quint64 sequence = 0;
     QElapsedTimer captureClock;
     QElapsedTimer guardClock;
@@ -396,6 +400,7 @@ struct X11Source::Impl {
         if (!ensureShm()) {
             return false;
         }
+        prevFrame = QImage();
         ++stats.rebuilds;
         needFull = true;
         return true;
@@ -491,6 +496,8 @@ void X11Source::close()
     s.root = None;
     s.target = None;
     s.captured = None;
+    s.clientOffset = QPoint(0, 0);
+    s.prevFrame = QImage();
     s.dead = false;
     s.needFull = true;
 }
@@ -505,24 +512,99 @@ bool X11Source::setTarget(unsigned long windowId)
 
     s.target = static_cast<Window>(windowId);
     s.captured = s.target;
+    s.clientOffset = QPoint(0, 0);
+    s.prevFrame = QImage();
     s.dead = false;
     s.needFull = true;
     s.lastError.clear();
 
-    {
+    // 若开启捕获标题栏，向上查找 WM 包装父框（其父为 root 且 viewable 尺寸大于目标客户窗）
+    Window wmFrame = None;
+    QPoint wmOffset(0, 0);
+    if (s.captureTitleBar && s.root != None) {
+        XWindowAttributes targetAttrs{};
+        ErrorTrap attrTrap;
+        const bool targetOk = XGetWindowAttributes(s.dpy, s.target, &targetAttrs) != 0
+                              && attrTrap.sync(s.dpy) == 0;
+        if (targetOk) {
+            Window cur = s.target;
+            Window candidate = None;
+            for (int depth = 0; depth < 8; ++depth) {
+                Window rootRet = None;
+                Window parentRet = None;
+                Window* kids = nullptr;
+                unsigned int nKids = 0;
+                ErrorTrap treeTrap;
+                const Status ok = XQueryTree(s.dpy, cur, &rootRet, &parentRet, &kids, &nKids);
+                const int err = treeTrap.sync(s.dpy);
+                if (kids) {
+                    XFree(kids);
+                }
+                if (!ok || err != 0 || parentRet == None) {
+                    break;
+                }
+                if (parentRet == s.root) {
+                    if (cur != s.target) {
+                        candidate = cur;
+                    }
+                    break;
+                }
+                cur = parentRet;
+            }
+            if (candidate != None) {
+                XWindowAttributes frameAttrs{};
+                ErrorTrap fTrap;
+                if (XGetWindowAttributes(s.dpy, candidate, &frameAttrs) != 0
+                    && fTrap.sync(s.dpy) == 0 && frameAttrs.map_state == IsViewable
+                    && (frameAttrs.width > targetAttrs.width
+                        || frameAttrs.height > targetAttrs.height)) {
+                    int ox = 0;
+                    int oy = 0;
+                    Window childRet = None;
+                    ErrorTrap trTrap;
+                    if (XTranslateCoordinates(s.dpy, s.target, candidate, 0, 0, &ox, &oy, &childRet)
+                            != 0
+                        && trTrap.sync(s.dpy) == 0) {
+                        wmFrame = candidate;
+                        wmOffset = QPoint(qMax(0, ox), qMax(0, oy));
+                    }
+                }
+            }
+        }
+    }
+
+    auto tryBind = [&](Window win) -> bool {
+        s.captured = win;
         ErrorTrap trap;
         XCompositeRedirectWindow(s.dpy, s.captured, CompositeRedirectAutomatic);
         const int err = trap.sync(s.dpy);
         if (err != 0) {
             s.lastError = QStringLiteral("XCompositeRedirectWindow 失败（err=%1）").arg(err);
-            s.captured = None;
-            s.target = None;
             return false;
         }
+        if (!s.rebuild()) {
+            ErrorTrap utrap;
+            XCompositeUnredirectWindow(s.dpy, s.captured, CompositeRedirectAutomatic);
+            utrap.sync(s.dpy);
+            return false;
+        }
+        return true;
+    };
+
+    bool bound = false;
+    if (wmFrame != None && tryBind(wmFrame)) {
+        s.clientOffset = wmOffset;
+        bound = true;
+    } else {
+        s.clientOffset = QPoint(0, 0);
+        bound = tryBind(s.target);
     }
 
-    if (!s.rebuild()) {
+    if (!bound) {
         const QString reason = s.lastError;
+        s.captured = None;
+        s.target = None;
+        s.clientOffset = QPoint(0, 0);
         releaseTarget();
         s.lastError = reason;
         return false;
@@ -564,6 +646,8 @@ void X11Source::releaseTarget()
     }
     s.target = None;
     s.captured = None;
+    s.clientOffset = QPoint(0, 0);
+    s.prevFrame = QImage();
     s.dead = false;
     s.needFull = true;
 }
@@ -576,6 +660,59 @@ unsigned long X11Source::targetId() const
 unsigned long X11Source::displayHandle() const
 {
     return reinterpret_cast<unsigned long>(d->dpy);
+}
+
+QString X11Source::duplicateFrameModeName(DuplicateFrameMode mode)
+{
+    switch (mode) {
+    case DuplicateFrameMode::Dynamic:
+        return QStringLiteral("dynamic");
+    case DuplicateFrameMode::AlwaysCheck:
+        return QStringLiteral("always");
+    case DuplicateFrameMode::Never:
+        return QStringLiteral("never");
+    }
+    return QStringLiteral("dynamic");
+}
+
+X11Source::DuplicateFrameMode X11Source::duplicateFrameModeFromName(const QString& name)
+{
+    const QString lower = name.trimmed().toLower();
+    if (lower == QLatin1String("never") || lower == QLatin1String("off")) {
+        return DuplicateFrameMode::Never;
+    }
+    if (lower == QLatin1String("always") || lower == QLatin1String("always_check")
+        || lower == QLatin1String("alwayscheck")) {
+        return DuplicateFrameMode::AlwaysCheck;
+    }
+    return DuplicateFrameMode::Dynamic;
+}
+
+void X11Source::setDuplicateFrameMode(DuplicateFrameMode mode)
+{
+    d->duplicateMode = mode;
+    d->prevFrame = QImage();
+    setDamageEnabled(mode != DuplicateFrameMode::Never);
+}
+
+X11Source::DuplicateFrameMode X11Source::duplicateFrameMode() const
+{
+    return d->duplicateMode;
+}
+
+void X11Source::setCaptureTitleBar(bool on)
+{
+    d->captureTitleBar = on;
+}
+
+bool X11Source::captureTitleBar() const
+{
+    return d->captureTitleBar;
+}
+
+QPoint X11Source::clientOffset() const
+{
+    return d->clientOffset;
 }
 
 void X11Source::setDamageEnabled(bool on)
@@ -609,6 +746,7 @@ void X11Source::setCropMargins(const QMargins& margins)
         return;
     }
     s.crop = margins;
+    s.prevFrame = QImage();
     if (!s.dpy || s.captured == None) {
         return; // 还没设定目标：下一次 setTarget/rebuild 自然带上新裁剪
     }
@@ -821,6 +959,24 @@ bool X11Source::pollFrame(QImage* out)
                 line[x] = qRgb(r, g, b);
             }
         }
+    }
+    if (s.duplicateMode == DuplicateFrameMode::AlwaysCheck) {
+        if (s.prevFrame.size() == out->size() && s.prevFrame.format() == out->format()) {
+            const size_t cmpBytes = static_cast<size_t>(
+                qMin(outWidth * 4, qMin(s.prevFrame.bytesPerLine(), out->bytesPerLine())));
+            bool identical = true;
+            for (int y = 0; y < outHeight; ++y) {
+                if (std::memcmp(s.prevFrame.constScanLine(y), out->constScanLine(y), cmpBytes) != 0) {
+                    identical = false;
+                    break;
+                }
+            }
+            if (identical) {
+                ++s.stats.duplicatesSkipped;
+                return false;
+            }
+        }
+        s.prevFrame = out->copy();
     }
     return true;
 }

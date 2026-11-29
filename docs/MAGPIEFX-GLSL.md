@@ -16,7 +16,7 @@
 //!MAGPIE EFFECT
 //!VERSION 1            // 必需，必须等于 1（HLSL 版 MagpieFX 是 4，语言不同故不复用版本号）
 //!SORT_NAME CuNNy 4x12 // 可选，仅用于 UI 排序
-//!CAPABILITY FP16      // 可选，本实现忽略（GL 侧一律 float32）
+//!CAPABILITY FP16      // 可选：启用时优先走 GLSL 450 + float16_t 的 OpenGL SPIR-V 路径（失败或设 WSCALING_DISABLE_FP16=1 时回退到 FP32 GLSL 4.30）
 ```
 
 ### 2.2 参数
@@ -74,9 +74,9 @@ SamplerState sam1;
 //!NUM_THREADS 64, 1, 1  // CS 必需（缺省维 = 1）
 void Pass1(uint2 blockStart, uint3 threadId) { ... }   // CS 入口
 ```
-- PS 风格入口：`MF4 Pass1(float2 pos)`；引擎按 16×16 块、每块 256 线程包装成 compute。
+- PS 风格入口：`MF4 Pass1(float2 pos)`，`pos` 为归一化输出坐标 `(pixel + 0.5) * GetOutputPt()`（范围 `[0, 1]`）；引擎按 16×16 块、每块 256 线程包装成 compute。
 - 通道号必须从 1 连续；最后一个通道必须且只能 `OUT OUTPUT`；OUTPUT 不能作输入；INPUT 与文件纹理不能作输出。
-- `//!STYLE PS` 的通道不能用 MULTI-OUT（v1 不支持 MRT）。
+- `//!STYLE PS` 的通道支持通过 `out vec4` 参数写出多输出（MRT）。
 
 ### 2.6 公共代码
 ```
@@ -89,11 +89,18 @@ float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 ## 3. 引擎注入（正文里可直接用）
 
 ```glsl
-// 类型别名
+// 类型别名（FP32 模式）
 #define MF1 float
 #define MF2 vec2
 #define MF3 vec3
 #define MF4 vec4
+// SPIR-V FP16 模式（当 //!CAPABILITY FP16 且环境支持 GL_ARB_gl_spirv + glslangValidator）
+// #version 450 core + GL_EXT_shader_explicit_arithmetic_types_float16
+// #define MP_FP16 1
+// #define MF float16_t / MF1..MF4 / MP_MAT2x2..4x4 = f16vec* / f16mat*
+// built-in uniform 使用 layout(location = 0..4)，参数为 layout(location = 5 + idx)，输入 sampler 为 layout(binding = unit)
+```
+- 采样：`textureLod(INPUT, uv, 0.0)`、`texelFetch(INPUT, ivec2(p), 0)`、`mpGatherRed/Green/Blue/Alpha`（映射到硬件 `textureGather`）。
 // 尺寸与缩放
 uniform uvec2 uInputSize; uniform uvec2 uOutputSize;
 uniform vec2  uInputPt;   uniform vec2  uOutputPt; uniform vec2 uScale;
@@ -220,4 +227,8 @@ uvec2 Rmp8x8(uint id) { return uvec2(id & 7u, id >> 3u); }  // 8x8 块内线性 
 ### 7.10 计时
 - 真实 GPU：每 pass 异步 `GL_TIME_ELAPSED`（双缓冲、非阻塞轮询）。
 - 检测到软件渲染器（llvmpipe/softpipe/swrast）时自动降级为逐通道 `glFinish` + 同步查询，并在输出里打印一行说明（Mesa 下连续 pass 的查询区间会整体错位，无法归属）。可用 `WSCALING_SYNC_TIMING=0/1` 强制。
+
+### 7.11 SPIR-V FP16 与寄存器活跃期优化
+- `//!CAPABILITY FP16` 效果在检测到 `GL_ARB_gl_spirv`（或 OpenGL >= 4.6）与 `glslangValidator` 时，以 GLSL 450 + `GL_EXT_shader_explicit_arithmetic_types_float16` 经 `glslangValidator -G --target-env opengl` 编译为 SPIR-V，再通过 `glShaderBinary` + `glSpecializeShader` 链接并缓存 `.spv` 字节码至 `ShaderCache`（FP32 仍缓存 `glProgramBinary` `.bin`）。设 `WSCALING_DISABLE_FP16=1` 可强制回退至 FP32 GLSL 4.30；任何 SPIR-V 编译/链接失败也会自动回退。目前对在 Mesa Iris 上实测更快的模型（如 `CuNNy2/*`、`FSRCNNX/*`、`ACNet` 等）选择性开启 `//!CAPABILITY FP16`。
+- `tools/hlsl2glsl.py` 对 `Anime4K`（tap splitting + 唯一常真 uniform 基本块栅栏 `if (GetInputSize().x != ...)`）与 `CuNNy2`（tiled tap splitting）的大核卷积通道拆分为 2-tap 作用域块以降低寄存器峰值，配合 `textureGather` 硬件指令促使 Mesa NIR/Iris 编译为 `SIMD16` 且消除寄存器溢出。
 

@@ -1,5 +1,6 @@
 #include "main_window.h"
 
+#include "core/host/dbus_service.h"
 #include "core/host/shortcuts.h"
 #include "core/host/state_guard.h"
 #include "core/settings/profile_matcher.h"
@@ -15,6 +16,8 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QListWidget>
 #include <QMenu>
 #include <QStackedWidget>
@@ -96,18 +99,26 @@ MainWindow::MainWindow(QWidget* parent)
             [this](const QString& name, const QString& combo, const QString& reason) {
                 reportShortcutFailure(name, combo, reason);
             });
-    connect(m_controller, &ScalingController::screenshotSaved, this,
-            [this](const QString& path) { notify(QStringLiteral("截图已保存：%1").arg(path), false); });
+    connect(m_controller, &ScalingController::screenshotSaved, this, [this](const QString& path) {
+        if (m_dbus) {
+            m_dbus->notifyScreenshotSaved(path);
+        }
+        notify(QStringLiteral("截图已保存：%1").arg(path), false);
+    });
     connect(m_controller, &ScalingController::screenshotFailed, this,
             [this](const QString& error) { notify(QStringLiteral("截图失败：%1").arg(error), true); });
 
     buildUi();
     createTray();
 
-    // GAP-006：非放大期间也要有全局热键（Ctrl+Alt+M 开始放大）。
+    // GAP-006：非放大期间也要有全局热键（Ctrl+Alt+M 开始全屏放大 / Ctrl+Alt+W 窗口化放大）。
     m_idleShortcuts = new ws::Shortcuts(this);
     connect(m_idleShortcuts, &ws::Shortcuts::registrationFailed, this,
             &MainWindow::reportShortcutFailure);
+    connect(m_idleShortcuts, &ws::Shortcuts::scaleFullscreen, this,
+            [this] { startScaling(0, QString(), 0); });
+    connect(m_idleShortcuts, &ws::Shortcuts::scaleWindowed, this,
+            [this] { startScaling(0, QString(), 1); });
     applyIdleShortcuts();
 
     // 预设迁移：旧配置已备份并换成内置社区预设（loadSettings 内完成）。
@@ -124,12 +135,26 @@ MainWindow::MainWindow(QWidget* parent)
         notify(staleNotice, true);
     }
 
-    if (qEnvironmentVariable("WS_AUTO_SCALE") == QLatin1String("1")) {
-        m_foregroundPoll = new QTimer(this);
-        m_foregroundPoll->setInterval(500);
-        connect(m_foregroundPoll, &QTimer::timeout, this, &MainWindow::pollForeground);
-        m_foregroundPoll->start();
-    }
+    updateAutoScaleTimer();
+
+    m_dbus = new ws::DBusService(this);
+    ws::DBusService::Handlers handlers;
+    handlers.status = [this]() { return statusJson(); };
+    handlers.scaleWindow = [this](qulonglong windowId, const QString& mode, bool windowed) {
+        startScaling(static_cast<unsigned long>(windowId), mode, windowed ? 1 : 0);
+        return m_controller && m_controller->running();
+    };
+    handlers.stop = [this]() { return stopScaling(); };
+    handlers.toggleWindowed = [this]() { return toggleWindowed(); };
+    handlers.takeScreenshot = [this]() { return takeScreenshotNow(); };
+    handlers.takePassScreenshots = [this]() { return takePassScreenshotsNow(); };
+    handlers.showMainWindow = [this]() { showMainWindow(); };
+    handlers.listModes = [this]() { return modeNames(); };
+    handlers.setScalingMode = [this](const QString& modeName) {
+        return setScalingModeByName(modeName);
+    };
+    m_dbus->setHandlers(std::move(handlers));
+    m_dbus->registerService();
 }
 
 MainWindow::~MainWindow()
@@ -173,6 +198,7 @@ void MainWindow::buildUi()
         m_stack->setCurrentIndex(row);
         if (row == 0 && m_home) {
             m_home->refreshWindows();
+            m_home->reloadModes();
         }
     });
 }
@@ -230,15 +256,38 @@ void MainWindow::rebuildPages()
         }
         scheduleSave();
     });
-    connect(m_home, &HomePage::scaleRequested, this, &MainWindow::startScaling);
+    connect(m_home, &HomePage::scaleRequested, this,
+            [this](unsigned long windowId, const QString& modeName) {
+                startScaling(windowId, modeName);
+            });
+    connect(m_home, &HomePage::modeSelected, this, [this](const QString&) {
+        if (m_profiles) {
+            m_profiles->reload();
+        }
+        if (m_modes) {
+            m_modes->reload();
+        }
+    });
+    connect(m_home, &HomePage::autoScaleChanged, this, [this](bool) { updateAutoScaleTimer(); });
     connect(m_home, &HomePage::stopRequested, m_controller, &ScalingController::stop);
     connect(m_modes, &ScalingModesPage::settingsChanged, this, [this] {
         if (m_profiles) {
             m_profiles->reload();
         }
+        if (m_home) {
+            m_home->reloadModes();
+        }
         scheduleSave();
     });
-    connect(m_profiles, &ProfilePage::settingsChanged, this, &MainWindow::scheduleSave);
+    connect(m_profiles, &ProfilePage::settingsChanged, this, [this] {
+        if (m_home) {
+            m_home->reloadModes();
+        }
+        if (m_modes) {
+            m_modes->reload();
+        }
+        scheduleSave();
+    });
     connect(m_settingsPage, &SettingsPage::settingsChanged, this, [this] {
         updateTrayVisibility();
         scheduleSave();
@@ -357,15 +406,100 @@ void MainWindow::showMainWindow()
     }
 }
 
-void MainWindow::startScaling(unsigned long windowId)
+void MainWindow::startScaling(unsigned long windowId, const QString& modeOverride,
+                              int windowedOverride)
 {
     if (!m_controller || m_controller->running()) {
         return;
     }
+    // HostSession::start() 会通过 XGrabKey 独占抓取热键；必须先释放空闲态热键避免自冲突 BadAccess。
+    releaseIdleShortcuts();
     QString error;
-    if (!m_controller->start(m_settings, windowId, &error)) {
+    if (!m_controller->start(m_settings, windowId, &error, modeOverride, windowedOverride)) {
+        applyIdleShortcuts();
         std::fprintf(stderr, "ws: %s\n", error.toUtf8().constData());
         statusBar()->showMessage(error, 6000);
+    }
+}
+
+bool MainWindow::stopScaling()
+{
+    if (!m_controller || !m_controller->running()) {
+        return false;
+    }
+    m_controller->stop();
+    return true;
+}
+
+bool MainWindow::toggleWindowed()
+{
+    return m_controller && m_controller->toggleWindowed();
+}
+
+bool MainWindow::takeScreenshotNow()
+{
+    if (!m_controller || !m_controller->running()) {
+        return false;
+    }
+    m_controller->takeScreenshot();
+    return true;
+}
+
+QStringList MainWindow::takePassScreenshotsNow(const QString& outputDir)
+{
+    return m_controller ? m_controller->takePassScreenshots(outputDir) : QStringList();
+}
+
+bool MainWindow::setScalingModeByName(const QString& modeName)
+{
+    const QString trimmed = modeName.trimmed();
+    if (!modeNames().contains(trimmed)) {
+        return false;
+    }
+    if (!m_settings.profiles.isEmpty()) {
+        m_settings.profiles[0].scalingMode = trimmed;
+    }
+    if (m_profiles) {
+        m_profiles->reload();
+    }
+    scheduleSave();
+    return true;
+}
+
+QString MainWindow::statusJson() const
+{
+    QJsonObject obj;
+    const bool scaling = m_controller && m_controller->running();
+    obj.insert(QStringLiteral("scaling"), scaling);
+    obj.insert(QStringLiteral("windowId"),
+               QStringLiteral("0x%1").arg(scaling ? m_controller->target() : 0, 0, 16));
+    obj.insert(QStringLiteral("windowed"), scaling && m_controller->isWindowed());
+    obj.insert(QStringLiteral("mode"), scaling ? m_controller->currentModeName() : QString());
+    obj.insert(QStringLiteral("renderer"), m_controller ? m_controller->rendererName() : QString());
+    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+QStringList MainWindow::modeNames() const
+{
+    return ws::settings::scalingModeNames(m_settings);
+}
+
+void MainWindow::updateAutoScaleTimer()
+{
+    const bool enabled =
+        m_settings.autoScaleEnabled || qEnvironmentVariable("WS_AUTO_SCALE") == QLatin1String("1");
+    if (enabled) {
+        if (!m_foregroundPoll) {
+            m_foregroundPoll = new QTimer(this);
+            m_foregroundPoll->setInterval(500);
+            connect(m_foregroundPoll, &QTimer::timeout, this, &MainWindow::pollForeground);
+        }
+        if (!m_foregroundPoll->isActive()) {
+            m_lastForeground = 0;
+            m_foregroundPoll->start();
+        }
+    } else if (m_foregroundPoll && m_foregroundPoll->isActive()) {
+        m_foregroundPoll->stop();
     }
 }
 
@@ -379,10 +513,17 @@ void MainWindow::onScaleStarted()
     if (m_about && m_controller) {
         m_about->setRenderer(m_controller->rendererName());
     }
+    if (m_dbus && m_controller) {
+        m_dbus->notifyScalingStateChanged(true, m_controller->target(),
+                                          m_controller->currentModeName());
+    }
 }
 
 void MainWindow::onScaleStopped()
 {
+    if (m_dbus) {
+        m_dbus->notifyScalingStateChanged(false, 0, QString());
+    }
     applyIdleShortcuts();
     if (m_restoreAfterScale) {
         showMainWindow();
@@ -488,6 +629,12 @@ void MainWindow::scheduleSave()
 
 void MainWindow::saveNow()
 {
+    if (!m_settings.profiles.isEmpty()) {
+        if (const ws::settings::ScalingMode* defMode =
+                ws::settings::scalingModeFor(m_settings, m_settings.profiles.at(0).scalingMode)) {
+            m_settings.chain = defMode->effects;
+        }
+    }
     QString error;
     if (!ws::settings::saveSettings(m_settings, &error) && !error.isEmpty()) {
         std::fprintf(stderr, "ws: %s\n", error.toUtf8().constData());

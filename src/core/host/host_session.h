@@ -22,6 +22,7 @@ class RenderView;
 class RenderGLWidget;
 
 namespace ws {
+class ScreenInhibitor;
 class Shortcuts;
 }
 
@@ -58,6 +59,19 @@ public:
         QString targetTitle;
         //! GAP-003：捕获裁剪（左/上/右/下 px，源窗口客户区坐标）。
         QMargins cropMargins;
+        QString scaleMode = QStringLiteral("fit");
+        bool is3DGameMode = false;
+        bool keepScreenOn = false;
+        int minFrameRate = 0;
+        bool inlineEffectParams = false;
+        bool captureTitleBar = false;
+        QString duplicateFrameDetectionMode = QStringLiteral("dynamic");
+        bool drawCursor = false;
+        double cursorScaling = 0.0;
+        QString cursorInterpolationMode = QStringLiteral("nearest");
+        bool adjustCursorSpeed = true;
+        bool autoHideCursor = false;
+        double autoHideCursorDelay = 3.0;
     };
 
     //! GAP-002：全屏（无边框覆盖）与窗口化（普通带边框可缩放窗口）两种呈现模式。
@@ -113,6 +127,8 @@ public slots:
     void cycleToolbar();
     //! GAP-008：从最终渲染纹理取帧 -> Screenshot::save。
     void takeScreenshot();
+    //! 导出每个中间 pass 的输出帧（PNG + DDS）。
+    QStringList takePassScreenshots(const QString& outputDir = QString());
     //! GAP-006：重新注册（放大中修改热键后调用）。
     void applyShortcuts(const ws::settings::Shortcuts& shortcuts);
     //! GAP-007：运行时开关触控映射。
@@ -153,6 +169,7 @@ private:
     std::unique_ptr<Injector> m_injector;
     std::unique_ptr<Hotkeys> m_hotkeys;
     std::unique_ptr<ws::Shortcuts> m_shortcuts;
+    std::unique_ptr<ws::ScreenInhibitor> m_inhibitor;
     RenderView* m_view = nullptr;
     QObject* m_injectorNotifier = nullptr;
     QObject* m_watchdog = nullptr;
@@ -177,6 +194,7 @@ private:
     QString m_targetTitle;
     double m_windowedScale = 0.0;
     bool m_windowed = false;
+    bool m_is3DGameMode = false;
     bool m_pointerInContent = false;
     QMargins m_cropMargins;
     QSize m_targetSize;

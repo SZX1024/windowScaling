@@ -26,7 +26,7 @@ public:
 
     bool initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& desc,
                     const EffectOption& option, const QSize& inputSize, const QSize& rendererSize,
-                    QStringList* errors = nullptr);
+                    QStringList* errors = nullptr, bool inlineParams = false);
     void release();
 
     //! 输入尺寸/渲染区变化时重建内部纹理，但复用已编译的 program（DEBT-005）。
@@ -44,11 +44,19 @@ public:
     bool dispatchPass(QOpenGLFunctions_4_3_Core* gl, int passIndex, bool memoryBarrier = true);
     void draw(QOpenGLFunctions_4_3_Core* gl, unsigned int inputTexture, const QSize& inputSize);
 
+    struct PassTarget {
+        QString name;
+        unsigned int texture = 0;
+        QSize size;
+    };
+    QVector<PassTarget> passOutputTargets(int passIndex) const;
+
     unsigned int outputTexture() const { return m_outputTexture; }
     QSize outputSize() const { return m_outputSize; }
     QSize inputSize() const { return m_inputSize; }
     QSize rendererSize() const { return m_rendererSize; }
     int passCount() const { return m_passes.size(); }
+    bool isFp16() const { return m_fp16; }
 
     //! 按配方规则计算 OUTPUT 尺寸（OUTPUT 自带尺寸时以表达式为准）。
     static QSize computeOutputSize(const EffectDesc& desc, const EffectOption& option,
@@ -73,8 +81,10 @@ private:
     };
 
     struct OutputBinding {
+        QString name;
         int binding = 0;
         unsigned int texture = 0;
+        QSize size;
         unsigned int glFormat = 0;
     };
 
@@ -122,6 +132,7 @@ private:
     QVector<PassRuntime> m_passes;
     QVector<unsigned int> m_samplers;
     bool m_initialized = false;
+    bool m_fp16 = false;
 };
 
 } // namespace magpiefx

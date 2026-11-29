@@ -6,11 +6,15 @@
 #include <QComboBox>
 #include <QCursor>
 #include <QDialog>
-#include <QFontMetrics>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QFile>
+#include <QFileDialog>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -36,8 +40,9 @@ const int kModesListWidth = 320;
 //! 描述换行用的文本宽度（略小于实际可用宽度 -> 行高只会偏大，不会压掉一行）。
 const int kModeDescriptionWidth = 272;
 
-//! 列表项内容：第一行名称，第二行灰色小字描述（描述为空则只有名称）。
-QWidget* makeModeItem(const ws::settings::ScalingMode& mode, QWidget* parent, int* heightOut)
+//! 列表项内容：第一行名称（附默认标记），第二行灰色小字描述（描述为空则只有名称）。
+QWidget* makeModeItem(const ws::settings::ScalingMode& mode, bool isDefault, QWidget* parent,
+                      int* heightOut)
 {
     auto* host = new QWidget(parent);
     // 点击穿到 viewport：列表项选择/键盘导航照旧，item widget 只负责画字。
@@ -46,7 +51,9 @@ QWidget* makeModeItem(const ws::settings::ScalingMode& mode, QWidget* parent, in
     column->setContentsMargins(8, 5, 8, 5);
     column->setSpacing(1);
 
-    auto* name = new QLabel(mode.name, host);
+    const QString title =
+        isDefault ? QStringLiteral("%1  %2").arg(mode.name, text("modes.defaultBadge")) : mode.name;
+    auto* name = new QLabel(title, host);
     column->addWidget(name);
 
     int height = QFontMetrics(name->font()).height();
@@ -430,8 +437,13 @@ ScalingModesPage::ScalingModesPage(ws::settings::AppSettings* settings,
     leftLayout->addLayout(buttons);
 
     // 「覆盖预设」语义：一键把缩放模式列表换回内置社区预设（不动配置档等其它设置）。
+    auto* setDefaultButton = new QPushButton(text("modes.setDefault"), left);
     auto* restoreButton = new QPushButton(text("modes.restoreBuiltin"), left);
-    leftLayout->addWidget(restoreButton);
+    leftLayout->addWidget(rowOf({setDefaultButton, restoreButton}));
+
+    auto* exportButton = new QPushButton(text("modes.export"), left);
+    auto* importButton = new QPushButton(text("modes.import"), left);
+    leftLayout->addWidget(rowOf({exportButton, importButton}));
 
     auto* right = new QWidget(split);
     auto* rightLayout = new QVBoxLayout(right);
@@ -460,7 +472,10 @@ ScalingModesPage::ScalingModesPage(ws::settings::AppSettings* settings,
     connect(createButton, &QPushButton::clicked, this, &ScalingModesPage::createMode);
     connect(renameButton, &QPushButton::clicked, this, &ScalingModesPage::renameMode);
     connect(deleteButton, &QPushButton::clicked, this, &ScalingModesPage::deleteMode);
+    connect(setDefaultButton, &QPushButton::clicked, this, &ScalingModesPage::setAsDefaultMode);
     connect(restoreButton, &QPushButton::clicked, this, &ScalingModesPage::restoreBuiltinModes);
+    connect(exportButton, &QPushButton::clicked, this, &ScalingModesPage::exportModes);
+    connect(importButton, &QPushButton::clicked, this, &ScalingModesPage::importModes);
     connect(addButton, &QPushButton::clicked, this, &ScalingModesPage::addEffectFromMenu);
 
     reloadModes(0);
@@ -475,13 +490,15 @@ void ScalingModesPage::reloadModes(int keepRow)
 {
     m_modes->blockSignals(true);
     m_modes->clear();
+    const QString defaultMode =
+        !m_settings->profiles.isEmpty() ? m_settings->profiles.at(0).scalingMode : QString();
     for (const ws::settings::ScalingMode& mode : m_settings->scalingModes) {
         auto* item = new QListWidgetItem(m_modes);
         // 名称/描述由 item widget 绘制：DisplayRole 留空，否则 Qt 会在行内再画一遍名称。
         item->setData(Qt::AccessibleTextRole, mode.name);
         item->setData(Qt::UserRole, mode.description);
         int height = 0;
-        QWidget* host = makeModeItem(mode, m_modes, &height);
+        QWidget* host = makeModeItem(mode, mode.name == defaultMode, m_modes, &height);
         item->setSizeHint(QSize(0, height));
         m_modes->setItemWidget(item, host);
     }
@@ -754,6 +771,21 @@ void ScalingModesPage::deleteMode()
     emit settingsChanged();
 }
 
+void ScalingModesPage::setAsDefaultMode()
+{
+    const int index = m_modes->currentRow();
+    if (index < 0 || index >= m_settings->scalingModes.size()) {
+        return;
+    }
+    const ws::settings::ScalingMode& mode = m_settings->scalingModes.at(index);
+    if (!m_settings->profiles.isEmpty()) {
+        m_settings->profiles[0].scalingMode = mode.name;
+    }
+    m_settings->chain = mode.effects;
+    reloadModes(index);
+    emit settingsChanged();
+}
+
 void ScalingModesPage::restoreBuiltinModes()
 {
     if (QMessageBox::question(this, text("modes.restoreBuiltin"), text("modes.restoreConfirm"))
@@ -766,6 +798,49 @@ void ScalingModesPage::restoreBuiltinModes()
     QMessageBox::information(
         this, text("modes.restoreBuiltin"),
         text("modes.restoreDone").arg(m_settings->scalingModes.size()));
+}
+
+void ScalingModesPage::exportModes()
+{
+    const QString path = QFileDialog::getSaveFileName(
+        this, text("modes.export"), QStringLiteral("scaling-modes.json"),
+        QStringLiteral("JSON (*.json)"));
+    if (path.isEmpty()) {
+        return;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QMessageBox::warning(this, text("modes.export"), file.errorString());
+        return;
+    }
+    file.write(QJsonDocument(ws::settings::exportScalingModesJson(m_settings->scalingModes))
+                   .toJson(QJsonDocument::Indented));
+    file.close();
+}
+
+void ScalingModesPage::importModes()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this, text("modes.import"), QString(), QStringLiteral("JSON (*.json)"));
+    if (path.isEmpty()) {
+        return;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, text("modes.import"), file.errorString());
+        return;
+    }
+    QVector<ws::settings::ScalingMode> imported;
+    QString error;
+    if (!ws::settings::importScalingModesJson(file.readAll(), &imported, &error)) {
+        QMessageBox::warning(this, text("modes.import"), error);
+        return;
+    }
+    ws::settings::mergeImportedScalingModes(m_settings, imported, true);
+    reloadModes(0);
+    emit settingsChanged();
+    QMessageBox::information(this, text("modes.import"),
+                             text("modes.importDone").arg(imported.size()));
 }
 
 } // namespace ws::ui

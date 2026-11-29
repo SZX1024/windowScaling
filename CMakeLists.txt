@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets DBus)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets Network DBus)
 find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(X11 REQUIRED x11 xcomposite xext xtst gl)
@@ -67,6 +67,51 @@ enable_testing()
 add_executable(test_magpiefx tests/test_magpiefx.cpp)
 target_link_libraries(test_magpiefx PRIVATE magpiefx)
 add_test(NAME magpiefx COMMAND test_magpiefx)
+
+add_executable(test_features
+    tests/test_features.cpp
+    src/capture.cpp
+    src/capture.h
+    src/core/settings/settings.cpp
+    src/core/settings/settings.h
+    src/core/settings/profile_matcher.cpp
+    src/core/settings/profile_matcher.h
+    src/core/host/logger.cpp
+    src/core/host/logger.h
+    src/core/host/single_instance.cpp
+    src/core/host/single_instance.h
+    src/core/host/dbus_service.cpp
+    src/core/host/dbus_service.h
+    src/core/host/cursor_overlay.cpp
+    src/core/host/cursor_overlay.h
+    src/core/host/monitor_helper.cpp
+    src/core/host/monitor_helper.h
+    src/core/host/screenshot.cpp
+    src/core/host/screenshot.h
+    src/core/host/state_guard.cpp
+    src/core/host/state_guard.h
+    src/ui/effect_catalog.cpp
+    src/ui/effect_catalog.h
+    src/ui/home_page.cpp
+    src/ui/pages.h
+    src/ui/scaling_modes_page.cpp
+    src/ui/ui_strings.cpp
+    src/ui/ui_strings.h
+    src/ui/widgets.cpp
+    src/ui/widgets.h
+)
+target_include_directories(test_features PRIVATE src src/core/host src/core/settings src/ui)
+target_link_libraries(test_features PRIVATE
+    magpiefx
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Network
+    Qt6::DBus
+    ${X11_LIBRARIES}
+)
+add_test(NAME features COMMAND test_features)
+set_tests_properties(features PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
 # ---- v0.4 M2：ws（XDamage 门控捕获 + magpiefx 效果链 + 热键宿主）----
 pkg_check_modules(XDAMAGE QUIET xdamage)
 
@@ -109,6 +154,7 @@ target_compile_definitions(ws PRIVATE WSCALING_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ws PRIVATE
     magpiefx
     Qt6::DBus
+    Qt6::Network
     Qt6::Core
     Qt6::Gui
     Qt6::Widgets
@@ -153,7 +199,7 @@ set_tests_properties(touch PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 6
     SKIP_RETURN_CODE 77)
 add_test(NAME screenshot
     COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --screenshot-selftest ${CMAKE_BINARY_DIR}/test-screenshots)
-set_tests_properties(screenshot PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 120
+set_tests_properties(screenshot PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 60
     SKIP_RETURN_CODE 77)
 # 崩溃处理器回归（DEBT-002）：故意 SIGSEGV，必须 128+11=139 退出，且不得二次崩溃
 # （信号处理器里禁止 Xlib 调用，否则会在 _XkbReloadDpy 里再崩一次、掩盖首崩栈）。
@@ -164,5 +210,5 @@ add_test(NAME fatal_handler COMMAND sh -c
 set_tests_properties(fatal_handler PROPERTIES TIMEOUT 30)
 
 add_test(NAME windowed_crop COMMAND ${CMAKE_SOURCE_DIR}/bin/ws --p1-selftest)
-set_tests_properties(windowed_crop PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 180
+set_tests_properties(windowed_crop PROPERTIES ENVIRONMENT "${WS_SELFTEST_ENV}" TIMEOUT 45
     SKIP_RETURN_CODE 77)

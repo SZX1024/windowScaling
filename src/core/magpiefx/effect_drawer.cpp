@@ -3,11 +3,14 @@
 #include "expr.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QImage>
 #include <QOpenGLFunctions_4_3_Core>
 
 #include <cmath>
+#include <cstring>
 
 namespace magpiefx {
 namespace {
@@ -48,6 +51,129 @@ QSize sanitizedSize(double width, double height)
     const int w = qMax(1, roundToInt(width));
     const int h = qMax(1, roundToInt(height));
     return QSize(w, h);
+}
+
+struct DdsData {
+    QSize size;
+    unsigned int internalFormat = 0;
+    unsigned int uploadFormat = 0;
+    unsigned int uploadType = 0;
+    QByteArray pixels;
+};
+
+quint32 readU32LE(const char* p)
+{
+    quint32 v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+bool loadDdsFile(const QString& path, DdsData* out, bool headerOnly = false)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray raw = headerOnly ? file.read(148) : file.readAll();
+    if (raw.size() < 128 || std::memcmp(raw.constData(), "DDS ", 4) != 0) {
+        return false;
+    }
+    const char* data = raw.constData();
+    const quint32 headerSize = readU32LE(data + 4);
+    if (headerSize != 124) {
+        return false;
+    }
+    const quint32 height = readU32LE(data + 12);
+    const quint32 width = readU32LE(data + 16);
+    if (width == 0 || height == 0) {
+        return false;
+    }
+    const quint32 fourcc = readU32LE(data + 84);
+    const quint32 bpp = readU32LE(data + 88);
+    const quint32 rMask = readU32LE(data + 92);
+    const quint32 gMask = readU32LE(data + 96);
+
+    int offset = 128;
+    int bytesPerPixel = 0;
+    DdsData dds;
+    dds.size = QSize(static_cast<int>(width), static_cast<int>(height));
+
+    if (fourcc == 0x30315844u) { // "DX10"
+        if (raw.size() < 148) {
+            return false;
+        }
+        offset = 148;
+        const quint32 dxgi = readU32LE(data + 128);
+        switch (dxgi) {
+        case 10: // R16G16B16A16_FLOAT
+            dds.internalFormat = GL_RGBA16F;
+            dds.uploadFormat = GL_RGBA;
+            dds.uploadType = GL_HALF_FLOAT;
+            bytesPerPixel = 8;
+            break;
+        case 28: // R8G8B8A8_UNORM
+            dds.internalFormat = GL_RGBA8;
+            dds.uploadFormat = GL_RGBA;
+            dds.uploadType = GL_UNSIGNED_BYTE;
+            bytesPerPixel = 4;
+            break;
+        case 87: // B8G8R8A8_UNORM
+            dds.internalFormat = GL_RGBA8;
+            dds.uploadFormat = GL_BGRA;
+            dds.uploadType = GL_UNSIGNED_BYTE;
+            bytesPerPixel = 4;
+            break;
+        case 49: // R8G8_UNORM
+            dds.internalFormat = GL_RG8;
+            dds.uploadFormat = GL_RG;
+            dds.uploadType = GL_UNSIGNED_BYTE;
+            bytesPerPixel = 2;
+            break;
+        case 61: // R8_UNORM
+            dds.internalFormat = GL_R8;
+            dds.uploadFormat = GL_RED;
+            dds.uploadType = GL_UNSIGNED_BYTE;
+            bytesPerPixel = 1;
+            break;
+        default:
+            return false;
+        }
+    } else if (fourcc == 113u) { // D3DFMT_A16B16G16R16F
+        dds.internalFormat = GL_RGBA16F;
+        dds.uploadFormat = GL_RGBA;
+        dds.uploadType = GL_HALF_FLOAT;
+        bytesPerPixel = 8;
+    } else if (fourcc == 0u && bpp == 32) {
+        dds.internalFormat = GL_RGBA8;
+        dds.uploadFormat = (rMask == 0x00ff0000u) ? GL_BGRA : GL_RGBA;
+        dds.uploadType = GL_UNSIGNED_BYTE;
+        bytesPerPixel = 4;
+    } else if (fourcc == 0u && bpp == 16 && rMask == 0xffu && gMask == 0xff00u) {
+        dds.internalFormat = GL_RG8;
+        dds.uploadFormat = GL_RG;
+        dds.uploadType = GL_UNSIGNED_BYTE;
+        bytesPerPixel = 2;
+    } else if (fourcc == 0u && bpp == 8) {
+        dds.internalFormat = GL_R8;
+        dds.uploadFormat = GL_RED;
+        dds.uploadType = GL_UNSIGNED_BYTE;
+        bytesPerPixel = 1;
+    } else {
+        return false;
+    }
+
+    if (!headerOnly) {
+        const qint64 expectedBytes = static_cast<qint64>(width) * static_cast<qint64>(height)
+                                     * static_cast<qint64>(bytesPerPixel);
+        if (raw.size() < offset + expectedBytes) {
+            return false;
+        }
+        dds.pixels = raw.mid(offset, static_cast<int>(expectedBytes));
+    }
+    if (out) {
+        *out = dds;
+    }
+    return true;
 }
 
 } // namespace
@@ -168,7 +294,41 @@ bool EffectDrawer::createTexture(const QString& name, const QSize& size, const Q
         return false;
     }
 
-    const unsigned int internal = glFormatFromName(format);
+    unsigned int internal = glFormatFromName(format);
+    if (uploadFromFile) {
+        const EffectTexture* declared = m_desc.texture(name);
+        QString path = declared ? declared->sourceFile : QString();
+        if (QFileInfo(path).isRelative()) {
+            path = QFileInfo(m_desc.sourcePath).absoluteDir().filePath(path);
+        }
+        if (path.endsWith(QLatin1String(".dds"), Qt::CaseInsensitive)) {
+            DdsData dds;
+            if (!loadDdsFile(path, &dds, false)) {
+                return false;
+            }
+            if (format.isEmpty()) {
+                internal = dds.internalFormat;
+            }
+            unsigned int id = 0;
+            m_gl->glGenTextures(1, &id);
+            m_gl->glBindTexture(GL_TEXTURE_2D, id);
+            m_gl->glTexStorage2D(GL_TEXTURE_2D, 1, internal, dds.size.width(), dds.size.height());
+            m_gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            m_gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            m_gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            m_gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            m_gl->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            m_gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dds.size.width(), dds.size.height(),
+                                  dds.uploadFormat, dds.uploadType, dds.pixels.constData());
+            m_gl->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            texture->texture = id;
+            texture->size = dds.size;
+            texture->owned = true;
+            texture->glFormat = internal;
+            return true;
+        }
+    }
+
     unsigned int id = 0;
     m_gl->glGenTextures(1, &id);
     m_gl->glBindTexture(GL_TEXTURE_2D, id);
@@ -208,7 +368,7 @@ bool EffectDrawer::createTexture(const QString& name, const QSize& size, const Q
 
 bool EffectDrawer::initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& desc,
                               const EffectOption& option, const QSize& inputSize,
-                              const QSize& rendererSize, QStringList* errors)
+                              const QSize& rendererSize, QStringList* errors, bool inlineParams)
 {
     QStringList localErrors;
     auto report = [&](const QString& message) {
@@ -300,7 +460,7 @@ bool EffectDrawer::initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& d
 
     // 3. 通道程序
     const CompiledEffect compiled = compileEffect(
-        gl, desc, qgetenv("WSCALING_DUMP_SHADERS") == "1");
+        gl, desc, qgetenv("WSCALING_DUMP_SHADERS") == "1", inlineParams ? &option : nullptr);
     if (!compiled.errors.isEmpty()) {
         for (const CompileError& error : compiled.errors) {
             report(QStringLiteral("%1: 通道 %2 编译失败\n%3")
@@ -317,6 +477,8 @@ bool EffectDrawer::initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& d
         return false;
     }
 
+    m_fp16 = compiled.usedFp16Spirv;
+
     for (int i = 0; i < desc.passes.size(); ++i) {
         const EffectPass& pass = desc.passes.at(i);
         PassRuntime runtime;
@@ -326,11 +488,35 @@ bool EffectDrawer::initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& d
             continue;
         }
 
-        runtime.inputSizeLocation = gl->glGetUniformLocation(runtime.program, "uInputSize");
-        runtime.outputSizeLocation = gl->glGetUniformLocation(runtime.program, "uOutputSize");
-        runtime.inputPtLocation = gl->glGetUniformLocation(runtime.program, "uInputPt");
-        runtime.outputPtLocation = gl->glGetUniformLocation(runtime.program, "uOutputPt");
-        runtime.scaleLocation = gl->glGetUniformLocation(runtime.program, "uScale");
+        QHash<int, GLenum> spirvUniformTypes;
+        if (m_fp16) {
+            GLint activeCount = 0;
+            gl->glGetProgramInterfaceiv(runtime.program, GL_UNIFORM, GL_ACTIVE_RESOURCES, &activeCount);
+            const GLenum props[2] = {GL_LOCATION, GL_TYPE};
+            for (int r = 0; r < activeCount; ++r) {
+                GLint values[2] = {-1, 0};
+                gl->glGetProgramResourceiv(runtime.program, GL_UNIFORM, static_cast<unsigned int>(r), 2,
+                                           props, 2, nullptr, values);
+                if (values[0] >= 0
+                    && (values[1] == GL_UNSIGNED_INT_VEC2 || values[1] == GL_FLOAT_VEC2
+                        || values[1] == GL_INT || values[1] == GL_FLOAT)) {
+                    spirvUniformTypes.insert(values[0], static_cast<GLenum>(values[1]));
+                }
+            }
+            runtime.inputSizeLocation =
+                (spirvUniformTypes.value(0) == GL_UNSIGNED_INT_VEC2) ? 0 : -1;
+            runtime.outputSizeLocation =
+                (spirvUniformTypes.value(1) == GL_UNSIGNED_INT_VEC2) ? 1 : -1;
+            runtime.inputPtLocation = (spirvUniformTypes.value(2) == GL_FLOAT_VEC2) ? 2 : -1;
+            runtime.outputPtLocation = (spirvUniformTypes.value(3) == GL_FLOAT_VEC2) ? 3 : -1;
+            runtime.scaleLocation = (spirvUniformTypes.value(4) == GL_FLOAT_VEC2) ? 4 : -1;
+        } else {
+            runtime.inputSizeLocation = gl->glGetUniformLocation(runtime.program, "uInputSize");
+            runtime.outputSizeLocation = gl->glGetUniformLocation(runtime.program, "uOutputSize");
+            runtime.inputPtLocation = gl->glGetUniformLocation(runtime.program, "uInputPt");
+            runtime.outputPtLocation = gl->glGetUniformLocation(runtime.program, "uOutputPt");
+            runtime.scaleLocation = gl->glGetUniformLocation(runtime.program, "uScale");
+        }
 
         int unit = 0;
         for (const QString& name : pass.in) {
@@ -364,7 +550,8 @@ bool EffectDrawer::initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& d
             }
             runtime.inputs.append(binding);
             runtime.samplerLocations.append(
-                gl->glGetUniformLocation(runtime.program, name.toUtf8().constData()));
+                m_fp16 ? -1
+                       : gl->glGetUniformLocation(runtime.program, name.toUtf8().constData()));
         }
 
         int bindingIndex = 0;
@@ -378,8 +565,10 @@ bool EffectDrawer::initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& d
                 continue;
             }
             OutputBinding binding;
+            binding.name = name;
             binding.binding = bindingIndex++;
             binding.texture = target->texture;
+            binding.size = target->size;
             binding.glFormat = target->glFormat;
             if (runtime.outSize.isEmpty()) {
                 runtime.outSize = target->size;
@@ -394,15 +583,25 @@ bool EffectDrawer::initialize(QOpenGLFunctions_4_3_Core* gl, const EffectDesc& d
             report(QStringLiteral("%1: 通道 %2 没有有效的输出尺寸").arg(desc.name).arg(pass.index));
         }
 
-        for (const EffectParameter& parameter : desc.params) {
-            UniformSlot uniform;
-            uniform.isInt = parameter.isInt;
-            uniform.value = qBound(parameter.min,
-                                   option.parameter(parameter.name, parameter.def),
-                                   parameter.max);
-            uniform.location = gl->glGetUniformLocation(runtime.program, parameter.name.toUtf8().constData());
-            if (uniform.location >= 0) {
-                runtime.params.append(uniform);
+        if (!inlineParams) {
+            for (int pi = 0; pi < desc.params.size(); ++pi) {
+                const EffectParameter& parameter = desc.params.at(pi);
+                UniformSlot uniform;
+                uniform.isInt = parameter.isInt;
+                uniform.value = qBound(parameter.min,
+                                       option.parameter(parameter.name, parameter.def),
+                                       parameter.max);
+                if (m_fp16) {
+                    const int loc = 5 + pi;
+                    const GLenum expected = parameter.isInt ? GL_INT : GL_FLOAT;
+                    uniform.location = (spirvUniformTypes.value(loc) == expected) ? loc : -1;
+                } else {
+                    uniform.location =
+                        gl->glGetUniformLocation(runtime.program, parameter.name.toUtf8().constData());
+                }
+                if (uniform.location >= 0) {
+                    runtime.params.append(uniform);
+                }
             }
         }
 
@@ -456,6 +655,7 @@ void EffectDrawer::release()
     m_inputSize = QSize();
     m_rendererSize = QSize();
     m_initialized = false;
+    m_fp16 = false;
 }
 
 void EffectDrawer::destroyOwnedTextures()
@@ -532,15 +732,27 @@ bool EffectDrawer::createTextures(QStringList* localErrors)
             if (QFileInfo(path).isRelative()) {
                 path = QFileInfo(m_desc.sourcePath).absoluteDir().filePath(path);
             }
-            const QImage image(path);
-            if (image.isNull()) {
-                if (localErrors) {
-                    localErrors->append(QStringLiteral("%1: 无法加载 //!SOURCE %2")
-                                            .arg(name, texture.sourceFile));
+            if (path.endsWith(QLatin1String(".dds"), Qt::CaseInsensitive)) {
+                DdsData dds;
+                if (!loadDdsFile(path, &dds, true)) {
+                    if (localErrors) {
+                        localErrors->append(QStringLiteral("%1: 无法加载 //!SOURCE %2")
+                                                .arg(name, texture.sourceFile));
+                    }
+                    continue;
                 }
-                continue;
+                size = dds.size;
+            } else {
+                const QImage image(path);
+                if (image.isNull()) {
+                    if (localErrors) {
+                        localErrors->append(QStringLiteral("%1: 无法加载 //!SOURCE %2")
+                                                .arg(name, texture.sourceFile));
+                    }
+                    continue;
+                }
+                size = image.size();
             }
-            size = image.size();
         }
         if (!createTexture(texture.name, size, effectiveFormat(texture),
                            !texture.sourceFile.isEmpty())) {
@@ -589,6 +801,7 @@ void EffectDrawer::rebindPassTextures()
                 continue;
             }
             runtime.outputs[j].texture = target->texture;
+            runtime.outputs[j].size = target->size;
             runtime.outputs[j].glFormat = target->glFormat;
             if (outSize.isEmpty()) {
                 outSize = target->size;
@@ -769,6 +982,23 @@ bool EffectDrawer::dispatchPass(QOpenGLFunctions_4_3_Core* gl, int passIndex, bo
     }
     gl->glActiveTexture(GL_TEXTURE0);
     return true;
+}
+
+QVector<EffectDrawer::PassTarget> EffectDrawer::passOutputTargets(int passIndex) const
+{
+    QVector<PassTarget> out;
+    if (passIndex < 0 || passIndex >= m_passes.size()) {
+        return out;
+    }
+    const PassRuntime& runtime = m_passes.at(passIndex);
+    for (const OutputBinding& b : runtime.outputs) {
+        PassTarget t;
+        t.name = b.name;
+        t.texture = b.texture;
+        t.size = b.size;
+        out.append(t);
+    }
+    return out;
 }
 
 void EffectDrawer::draw(QOpenGLFunctions_4_3_Core* gl, unsigned int inputTexture,

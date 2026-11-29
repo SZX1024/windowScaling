@@ -284,7 +284,10 @@ private:
         }
 
         if (keyword == QLatin1String("CAPABILITY")) {
-            return true; // 本实现忽略
+            if (rest.contains(QLatin1String("FP16"), Qt::CaseInsensitive)) {
+                m_desc.fp16 = true;
+            }
+            return true;
         }
 
         if (keyword == QLatin1String("PARAMETER")) {
@@ -499,6 +502,10 @@ private:
 
     void handleContent(const QString& line, int lineNo)
     {
+        if (m_section != Section::Pass && m_section != Section::Common
+            && line.trimmed().startsWith(QLatin1String("//"))) {
+            return;
+        }
         switch (m_section) {
         case Section::Param:
             finalizeParam(line, lineNo);
@@ -727,8 +734,6 @@ private:
             if (pass.threadsX <= 0 || pass.threadsY <= 0 || pass.threadsZ <= 0) {
                 error(m_passStartLine, QStringLiteral("通道 %1 缺少 //!NUM_THREADS（CS 必需）").arg(pass.index));
             }
-        } else if (pass.out.size() > 1) {
-            error(m_passStartLine, QStringLiteral("通道 %1 是 PS 风格，不支持 MULTI-OUT").arg(pass.index));
         }
 
         // 入口函数必须叫 Pass<index>：正文里可能先出现辅助函数（如 FSR 的 FsrEasuTapF），

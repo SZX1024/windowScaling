@@ -16,6 +16,7 @@ class QTimer;
 
 namespace ws {
 class Shortcuts;
+class DBusService;
 }
 
 namespace ws::ui {
@@ -38,10 +39,19 @@ public:
     int pageCount() const;
     QString loadWarning() const { return m_loadWarning; }
 
-    void startScaling(unsigned long windowId);
+    void startScaling(unsigned long windowId, const QString& modeOverride = QString(),
+                      int windowedOverride = -1);
+    bool stopScaling();
+    bool toggleWindowed();
+    bool takeScreenshotNow();
+    QStringList takePassScreenshotsNow(const QString& outputDir = QString());
+    bool setScalingModeByName(const QString& modeName);
+    QString statusJson() const;
+    QStringList modeNames() const;
     //! --tray：即使配置关闭托盘也强制驻留。
     void setTrayForced(bool forced);
     void showMainWindow();
+    void updateAutoScaleTimer();
 
     ws::settings::AppSettings& settings() { return m_settings; }
 
@@ -81,6 +91,7 @@ private:
     QMenu* m_trayMenu = nullptr;
     ScalingController* m_controller = nullptr;
     ws::Shortcuts* m_idleShortcuts = nullptr;
+    ws::DBusService* m_dbus = nullptr;
     QTimer* m_saveTimer = nullptr;
     QTimer* m_foregroundPoll = nullptr;
     //! 同一批热键注册失败聚合成一条提示（避免一次启动弹四个托盘气泡）。

@@ -51,6 +51,9 @@ public:
                                  const QString& filenameTemplate, const QString& windowTitle,
                                  const QString& processName);
 
+    //! 将 QImage 写为无压缩 32 位 RGBA8 DDS 文件（用于中间 pass 导出）。
+    static bool saveDds(const QImage& image, const QString& path);
+
     //! 离线自检（WSCALING_SCREENSHOT_SELFTEST=<dir> 或 --screenshot-selftest <dir>）：
     //! 模板展开各组合、非法字符、码点截断、去重、缺省目录与回落、真实 PNG 落盘与尺寸。
     //! 返回失败项数（0 = 全通过）。

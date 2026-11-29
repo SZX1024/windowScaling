@@ -70,6 +70,7 @@ struct EffectDesc {
     QString sourcePath;
     QString sourceHash;
     bool canScale = true;
+    bool fp16 = false;
 
     const EffectTexture* texture(const QString& textureName) const
     {

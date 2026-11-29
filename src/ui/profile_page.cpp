@@ -1,17 +1,20 @@
 #include "pages.h"
 
+#include "capture.h"
 #include "core/settings/profile_matcher.h"
 #include "ui_strings.h"
 #include "widgets.h"
 
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScreen>
 #include <QSpinBox>
 #include <QVBoxLayout>
 
@@ -32,6 +35,23 @@ const char* kAlignmentLabels[] = {"profiles.align.topLeft",  "profiles.align.top
 
 const char* kInitialScaleValues[] = {"auto", "1.25", "1.5", "2", "custom"};
 
+const char* kScaleModeValues[] = {"fit", "integer", "stretch"};
+const char* kScaleModeLabels[] = {"profiles.scaleMode.fit", "profiles.scaleMode.integer",
+                                  "profiles.scaleMode.stretch"};
+
+const char* kMultiMonitorValues[] = {"closest", "intersected", "all"};
+const char* kMultiMonitorLabels[] = {"profiles.multiMonitor.closest",
+                                     "profiles.multiMonitor.intersected",
+                                     "profiles.multiMonitor.all"};
+
+const char* kDupModeValues[] = {"dynamic", "always", "never"};
+const char* kDupModeLabels[] = {"profiles.dupMode.dynamic", "profiles.dupMode.always",
+                                "profiles.dupMode.never"};
+
+const char* kCursorInterpValues[] = {"nearest", "bilinear"};
+const char* kCursorInterpLabels[] = {"profiles.cursorInterp.nearest",
+                                     "profiles.cursorInterp.bilinear"};
+
 int indexOf(const char* const* values, int count, const QString& value)
 {
     for (int i = 0; i < count; ++i) {
@@ -45,6 +65,10 @@ int indexOf(const char* const* values, int count, const QString& value)
 const int kAutoScaleCount = 3;
 const int kAlignmentCount = 9;
 const int kInitialScaleCount = 5;
+const int kScaleModeCount = 3;
+const int kMultiMonitorCount = 3;
+const int kDupModeCount = 3;
+const int kCursorInterpCount = 2;
 
 } // namespace
 
@@ -125,8 +149,11 @@ void ProfilePage::rebuildFields()
     connect(modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             [this, profileIndex, modeCombo, touch](int row) {
                 if (row >= 0 && row < m_settings->scalingModes.size()) {
-                    m_settings->profiles[profileIndex].scalingMode =
-                        m_settings->scalingModes.at(row).name;
+                    const auto& mode = m_settings->scalingModes.at(row);
+                    m_settings->profiles[profileIndex].scalingMode = mode.name;
+                    if (profileIndex == 0) {
+                        m_settings->chain = mode.effects;
+                    }
                     touch();
                 }
             });
@@ -199,6 +226,43 @@ void ProfilePage::rebuildFields()
                 touch();
             });
     general->addCard(text("profiles.outputAlignment"), QString(), alignCombo);
+
+    QStringList scaleModeLabels;
+    for (int i = 0; i < kScaleModeCount; ++i) {
+        scaleModeLabels.append(text(kScaleModeLabels[i]));
+    }
+    auto* scaleModeCombo = makeCombo(
+        scaleModeLabels, qMax(0, indexOf(kScaleModeValues, kScaleModeCount, profile->scaleMode)));
+    connect(scaleModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this, profileIndex, touch](int row) {
+                const int clamped = qBound(0, row, kScaleModeCount - 1);
+                m_settings->profiles[profileIndex].scaleMode =
+                    QString::fromLatin1(kScaleModeValues[clamped]);
+                touch();
+            });
+    general->addCard(text("profiles.scaleMode"), QString(), scaleModeCombo);
+
+    QStringList multiLabels;
+    for (int i = 0; i < kMultiMonitorCount; ++i) {
+        multiLabels.append(text(kMultiMonitorLabels[i]));
+    }
+    auto* multiCombo = makeCombo(
+        multiLabels,
+        qMax(0, indexOf(kMultiMonitorValues, kMultiMonitorCount, profile->multiMonitorMode)));
+    connect(multiCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this, profileIndex, touch](int row) {
+                const int clamped = qBound(0, row, kMultiMonitorCount - 1);
+                m_settings->profiles[profileIndex].multiMonitorMode =
+                    QString::fromLatin1(kMultiMonitorValues[clamped]);
+                touch();
+            });
+    general->addCard(text("profiles.multiMonitor"), QString(), multiCombo);
+
+    general->addCard(text("profiles.3dGameMode"), text("profiles.3dGameMode.desc"),
+                     makeSwitch(profile->is3DGameMode, [this, profileIndex, touch](bool on) {
+                         m_settings->profiles[profileIndex].is3DGameMode = on;
+                         touch();
+                     }));
     m_fieldLayout->addWidget(general);
 
     // ---- 源窗口 ----
@@ -258,7 +322,94 @@ void ProfilePage::rebuildFields()
                            secondaryLabel(text("profiles.top")), top,
                            secondaryLabel(text("profiles.right")), right,
                            secondaryLabel(text("profiles.bottom")), bottom}));
+    source->addCard(text("profiles.captureTitleBar"), QString(),
+                    makeSwitch(profile->captureTitleBar, [this, profileIndex, touch](bool on) {
+                        m_settings->profiles[profileIndex].captureTitleBar = on;
+                        touch();
+                    }));
+
+    QStringList dupLabels;
+    for (int i = 0; i < kDupModeCount; ++i) {
+        dupLabels.append(text(kDupModeLabels[i]));
+    }
+    auto* dupCombo = makeCombo(
+        dupLabels,
+        qMax(0, indexOf(kDupModeValues, kDupModeCount, profile->duplicateFrameDetectionMode)));
+    connect(dupCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this, profileIndex, touch](int row) {
+                const int clamped = qBound(0, row, kDupModeCount - 1);
+                m_settings->profiles[profileIndex].duplicateFrameDetectionMode =
+                    QString::fromLatin1(kDupModeValues[clamped]);
+                touch();
+            });
+    source->addCard(text("profiles.dupMode"), QString(), dupCombo);
     m_fieldLayout->addWidget(source);
+
+    // ---- 光标 ----
+    auto* cursorGroup = new SettingsGroup(text("profiles.group.cursor"), m_fieldHost);
+    cursorGroup->addCard(text("profiles.drawCursor"), QString(),
+                         makeSwitch(profile->drawCursor, [this, profileIndex, touch](bool on) {
+                             m_settings->profiles[profileIndex].drawCursor = on;
+                             touch();
+                         }));
+
+    auto* cursorScale = new QDoubleSpinBox();
+    cursorScale->setRange(0.0, 8.0);
+    cursorScale->setSingleStep(0.25);
+    cursorScale->setDecimals(2);
+    cursorScale->setSpecialValueText(text("profiles.cursorScale.auto"));
+    cursorScale->setValue(profile->cursorScaling);
+    connect(cursorScale, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+            [this, profileIndex, touch](double value) {
+                m_settings->profiles[profileIndex].cursorScaling = value;
+                touch();
+            });
+    cursorGroup->addCard(text("profiles.cursorScale"), QString(), cursorScale);
+
+    QStringList cursorInterpLabels;
+    for (int i = 0; i < kCursorInterpCount; ++i) {
+        cursorInterpLabels.append(text(kCursorInterpLabels[i]));
+    }
+    auto* cursorInterpCombo = makeCombo(
+        cursorInterpLabels,
+        qMax(0, indexOf(kCursorInterpValues, kCursorInterpCount, profile->cursorInterpolationMode)));
+    connect(cursorInterpCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this, profileIndex, touch](int row) {
+                const int clamped = qBound(0, row, kCursorInterpCount - 1);
+                m_settings->profiles[profileIndex].cursorInterpolationMode =
+                    QString::fromLatin1(kCursorInterpValues[clamped]);
+                touch();
+            });
+    cursorGroup->addCard(text("profiles.cursorInterp"), QString(), cursorInterpCombo);
+
+    cursorGroup->addCard(text("profiles.adjustCursorSpeed"), QString(),
+                         makeSwitch(profile->adjustCursorSpeed,
+                                    [this, profileIndex, touch](bool on) {
+                                        m_settings->profiles[profileIndex].adjustCursorSpeed = on;
+                                        touch();
+                                    }));
+
+    auto* autoHideDelay = new QDoubleSpinBox();
+    autoHideDelay->setRange(0.5, 30.0);
+    autoHideDelay->setSingleStep(0.5);
+    autoHideDelay->setDecimals(1);
+    autoHideDelay->setSuffix(QStringLiteral(" s"));
+    autoHideDelay->setValue(profile->autoHideCursorDelay);
+    autoHideDelay->setEnabled(profile->autoHideCursor);
+    connect(autoHideDelay, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+            [this, profileIndex, touch](double value) {
+                m_settings->profiles[profileIndex].autoHideCursorDelay = value;
+                touch();
+            });
+    auto* autoHideSwitch = makeSwitch(
+        profile->autoHideCursor, [this, profileIndex, autoHideDelay, touch](bool on) {
+            m_settings->profiles[profileIndex].autoHideCursor = on;
+            autoHideDelay->setEnabled(on);
+            touch();
+        });
+    cursorGroup->addCard(text("profiles.autoHideCursor"), QString(),
+                         rowOf({autoHideSwitch, autoHideDelay}));
+    m_fieldLayout->addWidget(cursorGroup);
 
     // ---- 性能 ----
     auto* performance = new SettingsGroup(text("profiles.group.performance"), m_fieldHost);
@@ -283,20 +434,28 @@ void ProfilePage::rebuildFields()
     m_fieldLayout->addWidget(performance);
 
     // ---- 匹配规则 ----
+    const bool isDefaultProfile = (profileIndex == 0);
     auto* matching = new SettingsGroup(text("profiles.group.match"), m_fieldHost);
-    auto* classRule = new QLineEdit(profile->classNameRule);
+    auto* classRule = new QLineEdit(isDefaultProfile ? QString() : profile->classNameRule);
     classRule->setMinimumWidth(240);
-    classRule->setPlaceholderText(QStringLiteral("game.exe / steam_app_*"));
+    classRule->setPlaceholderText(isDefaultProfile ? QStringLiteral("*")
+                                                   : QStringLiteral("game.exe / steam_app_*"));
+    classRule->setEnabled(!isDefaultProfile);
     connect(classRule, &QLineEdit::textEdited, this,
             [this, profileIndex, touch](const QString& value) {
                 m_settings->profiles[profileIndex].classNameRule = value;
                 touch();
             });
-    matching->addCard(text("profiles.classRule"), text("profiles.match.desc"), classRule);
+    matching->addCard(text("profiles.classRule"),
+                      isDefaultProfile ? text("profiles.defaultMatchHint")
+                                       : text("profiles.match.desc"),
+                      classRule);
 
-    auto* pathRule = new QLineEdit(profile->pathRule);
+    auto* pathRule = new QLineEdit(isDefaultProfile ? QString() : profile->pathRule);
     pathRule->setMinimumWidth(240);
-    pathRule->setPlaceholderText(QStringLiteral("game.exe"));
+    pathRule->setPlaceholderText(isDefaultProfile ? QStringLiteral("*")
+                                                  : QStringLiteral("game.exe"));
+    pathRule->setEnabled(!isDefaultProfile);
     connect(pathRule, &QLineEdit::textEdited, this,
             [this, profileIndex, touch](const QString& value) {
                 m_settings->profiles[profileIndex].pathRule = value;
@@ -306,9 +465,46 @@ void ProfilePage::rebuildFields()
 
     auto* matched = secondaryLabel(QString());
     auto* fill = new QPushButton(text("profiles.fillFromForeground"));
+    fill->setEnabled(!isDefaultProfile);
     connect(fill, &QPushButton::clicked, this,
             [this, profileIndex, classRule, pathRule, matched, touch] {
-                const ws::settings::WindowIdentity identity = ws::settings::foregroundIdentity();
+                ws::settings::WindowIdentity identity = ws::settings::foregroundIdentity();
+                const QString fgClassLower = identity.winClass.toLower();
+                if (identity.id == 0 || fgClassLower == QLatin1String("ws")
+                    || fgClassLower == QLatin1String("windowscaling")) {
+                    X11CaptureEngine capture;
+                    if (capture.open(nullptr)) {
+                        unsigned long bestId = 0;
+                        qint64 bestArea = -1;
+                        const QSize screen = QGuiApplication::primaryScreen()
+                                                 ? QGuiApplication::primaryScreen()->geometry().size()
+                                                 : QSize(1920, 1080);
+                        for (const XWindowItem& w : capture.listWindows()) {
+                            if (!w.isViewable || w.width < 320 || w.height < 200) {
+                                continue;
+                            }
+                            const QString cls = w.winClass.toLower();
+                            if (cls == QLatin1String("ws")
+                                || cls == QLatin1String("windowscaling")
+                                || cls == QLatin1String("xwaylandvideobridge")) {
+                                continue;
+                            }
+                            if (!m_settings->allowScaleMaximized
+                                && w.width >= screen.width() && w.height >= screen.height()) {
+                                continue;
+                            }
+                            const qint64 area = qint64(w.width) * w.height;
+                            if (area > bestArea) {
+                                bestArea = area;
+                                bestId = w.id;
+                            }
+                        }
+                        capture.close();
+                        if (bestId != 0) {
+                            identity = ws::settings::queryWindowIdentity(bestId);
+                        }
+                    }
+                }
                 m_settings->profiles[profileIndex].classNameRule = identity.winClass;
                 m_settings->profiles[profileIndex].pathRule = identity.processName;
                 classRule->setText(identity.winClass);

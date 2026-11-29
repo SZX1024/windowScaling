@@ -5,6 +5,7 @@
 #include "host_session.h"
 #include "hotkeys.h"
 #include "injector.h"
+#include "monitor_helper.h"
 #include "render_view.h"
 #include "x11_source.h"
 
@@ -165,20 +166,23 @@ unsigned long parseWinSpec(const QString& spec, bool* ok)
     return 0;
 }
 
-bool usableWindow(const XWindowItem& window, const QSize& screen)
+bool usableWindow(const XWindowItem& window, const QSize& screen, bool allowMaximized)
 {
     if (!window.isViewable || window.width < 320 || window.height < 200) {
         return false;
     }
-    if (window.width >= screen.width() && window.height >= screen.height()) {
+    if (!allowMaximized && window.width >= screen.width() && window.height >= screen.height()) {
         return false;
     }
     const QString windowClass = window.winClass.toLower();
+    if (windowClass == QLatin1String("ws") || windowClass == QLatin1String("windowscaling")) {
+        return false;
+    }
     return !window.title.trimmed().isEmpty() || windowClass.contains(QLatin1String("wine"))
            || windowClass.contains(QLatin1String("proton"));
 }
 
-unsigned long autoPickWindow(X11CaptureEngine& capture)
+unsigned long autoPickWindow(X11CaptureEngine& capture, bool allowMaximized = false)
 {
     const auto windows = capture.listWindows();
     const QSize screen = QGuiApplication::primaryScreen()->geometry().size();
@@ -186,7 +190,7 @@ unsigned long autoPickWindow(X11CaptureEngine& capture)
     unsigned long best = 0;
     long long bestArea = 0;
     for (const auto& window : windows) {
-        if (!usableWindow(window, screen)) {
+        if (!usableWindow(window, screen, allowMaximized)) {
             continue;
         }
         if (active != 0 && window.id == active) {
@@ -382,9 +386,9 @@ void installAcceptanceHooks(HostSession& session, const ws::settings::Shortcuts&
 
 } // namespace
 
-unsigned long pickTargetWindow(X11CaptureEngine& capture)
+unsigned long pickTargetWindow(X11CaptureEngine& capture, bool allowMaximized)
 {
-    return autoPickWindow(capture);
+    return autoPickWindow(capture, allowMaximized);
 }
 
 void installSignalHandlers()
@@ -448,6 +452,16 @@ int runScaling(const Options& options, const Config& config)
         return 1;
     }
 
+    ws::settings::AppSettings appSettings;
+    if (QFileInfo::exists(ws::settings::settingsFilePath())) {
+        QString settingsError;
+        if (!ws::settings::loadSettings(&appSettings, &settingsError) && !settingsError.isEmpty()) {
+            std::fprintf(stderr, "ws: %s\n", settingsError.toUtf8().constData());
+        }
+    } else {
+        appSettings = ws::settings::defaultSettings();
+    }
+
     unsigned long target = 0;
     if (!options.window.isEmpty()) {
         bool ok = false;
@@ -456,7 +470,7 @@ int runScaling(const Options& options, const Config& config)
             target = probe.findWindowByTitle(options.window);
         }
     } else {
-        target = autoPickWindow(probe);
+        target = autoPickWindow(probe, appSettings.allowScaleMaximized);
     }
     if (target == 0 || !probe.setTargetWindow(target)) {
         std::fprintf(stderr, "ws: 没有可用的目标窗口（id=0x%lx）\n", target);
@@ -476,15 +490,6 @@ int runScaling(const Options& options, const Config& config)
 
     // GAP-004/005/006/007/008/009：CLI 路径同样从 settings 取配置档，
     // 否则 --scale 起来以后对齐/限帧/热键/触控/截图全部不生效（此前只有 UI 路径应用）。
-    ws::settings::AppSettings appSettings;
-    if (QFileInfo::exists(ws::settings::settingsFilePath())) {
-        QString settingsError;
-        if (!ws::settings::loadSettings(&appSettings, &settingsError) && !settingsError.isEmpty()) {
-            std::fprintf(stderr, "ws: %s\n", settingsError.toUtf8().constData());
-        }
-    } else {
-        appSettings = ws::settings::defaultSettings();
-    }
     const ws::settings::WindowIdentity identity = ws::settings::queryWindowIdentity(target);
     const ws::settings::Profile& profile =
         ws::settings::profileFor(appSettings, identity.winClass, identity.processName);
@@ -498,14 +503,59 @@ int runScaling(const Options& options, const Config& config)
                      profile.outputAlignment.toUtf8().constData());
     }
 
+    const QString multiMonitor =
+        options.multiMonitorMode.isEmpty() ? profile.multiMonitorMode : options.multiMonitorMode;
+
+    const auto toChainEntry = [](const ws::settings::EffectEntry& entry) {
+        ChainEntry node;
+        node.effect = entry.effect;
+        node.params = entry.params;
+        node.scalingType = entry.scalingType;
+        node.scale = entry.scale;
+        return node;
+    };
+
+    QVector<Mode> settingsModes;
+    settingsModes.reserve(appSettings.scalingModes.size());
+    for (const ws::settings::ScalingMode& item : appSettings.scalingModes) {
+        Mode converted;
+        converted.name = item.name;
+        for (const ws::settings::EffectEntry& entry : item.effects) {
+            converted.chain.append(toChainEntry(entry));
+        }
+        if (!converted.chain.isEmpty()) {
+            settingsModes.append(converted);
+        }
+    }
+
+    QVector<ChainEntry> activeChain;
+    QString activeChainName;
+    if (!options.chain.isEmpty()) {
+        activeChain = config.chain;
+        activeChainName = ws::chainToString(config.chain);
+    } else {
+        const ws::settings::ScalingMode* mode =
+            ws::settings::scalingModeFor(appSettings, profile.scalingMode);
+        if (mode) {
+            activeChainName = mode->name;
+            for (const ws::settings::EffectEntry& entry : mode->effects) {
+                activeChain.append(toChainEntry(entry));
+            }
+        }
+        if (activeChain.isEmpty()) {
+            activeChain = config.chain;
+            activeChainName = QStringLiteral("默认");
+        }
+    }
+
     HostSession::Setup setup;
     setup.target = target;
     setup.targetRect = targetRect;
-    setup.overlayGeometry = QGuiApplication::primaryScreen()->geometry();
+    setup.overlayGeometry = ws::resolveOverlayGeometryForTarget(targetRect, multiMonitor);
     setup.title = QStringLiteral("windowScaling ws");
-    setup.chain = config.chain;
-    setup.chainName = QStringLiteral("默认");
-    setup.modes = buildModeList(config);
+    setup.chain = activeChain;
+    setup.chainName = activeChainName;
+    setup.modes = settingsModes.isEmpty() ? buildModeList(config) : settingsModes;
     setup.shortcuts = appSettings.shortcuts;
     // WSCALING_TOUCH_SIM 是触摸屏验收钩子：没有真实触屏时也要打开注入通道。
     setup.touchEnabled = appSettings.touchEnabled || qEnvironmentVariableIsSet("WSCALING_TOUCH_SIM");
@@ -522,6 +572,19 @@ int runScaling(const Options& options, const Config& config)
     setup.windowedScale = ws::windowedScaleFromProfile(profile);
     setup.targetTitle = probeTitle;
     setup.cropMargins = ws::cropMarginsFromProfile(profile);
+    setup.scaleMode = options.scaleMode.isEmpty() ? profile.scaleMode : options.scaleMode;
+    setup.is3DGameMode = options.game3DMode || profile.is3DGameMode;
+    setup.keepScreenOn = appSettings.keepScreenOn;
+    setup.minFrameRate = appSettings.minFrameRate;
+    setup.inlineEffectParams = appSettings.inlineEffectParams;
+    setup.captureTitleBar = profile.captureTitleBar;
+    setup.duplicateFrameDetectionMode = profile.duplicateFrameDetectionMode;
+    setup.drawCursor = profile.drawCursor;
+    setup.cursorScaling = profile.cursorScaling;
+    setup.cursorInterpolationMode = profile.cursorInterpolationMode;
+    setup.adjustCursorSpeed = profile.adjustCursorSpeed;
+    setup.autoHideCursor = profile.autoHideCursor;
+    setup.autoHideCursorDelay = profile.autoHideCursorDelay;
 
     HostSession session;
     QString error;
@@ -735,6 +798,11 @@ int runScaling(const Options& options, const Config& config)
 
 int runSelftest(const Options& options, const Config& config)
 {
+    struct AlarmGuard {
+        explicit AlarmGuard(unsigned int sec) { ::alarm(sec); }
+        ~AlarmGuard() { ::alarm(0); }
+    } alarmGuard(30);
+
     const int shmBefore = shmSegmentCount();
 
     TestTarget target;
@@ -748,14 +816,26 @@ int runSelftest(const Options& options, const Config& config)
     const QRect targetFrame = target.frameGeometry();
     const QRect targetRect(targetFrame.x(), targetFrame.y(), target.width(), target.height());
 
+    const auto makeEntry = [](const char* name) {
+        ChainEntry e;
+        e.effect = QString::fromLatin1(name);
+        return e;
+    };
+    const QVector<Mode> selftestModes = {
+        {QStringLiteral("默认"), {makeEntry("Bilinear")}},
+        {QStringLiteral("锐化"), {makeEntry("Bilinear"), makeEntry("CAS/CAS")}},
+        {QStringLiteral("轻量化"), {makeEntry("Bicubic"), makeEntry("Anime4K/Anime4K_Restore_Soft_S")}},
+    };
+
     HostSession::Setup setup;
     setup.target = targetId;
     setup.targetRect = targetRect;
     setup.overlayGeometry = QRect(360, 200, 960, 640);
     setup.title = QStringLiteral("ws-selftest-overlay");
-    setup.chain = config.chain;
+    // 自检仅使用轻量效果链，避免因用户 config.json 里存了重型预设而阻塞 30s 限超时。
+    setup.chain = options.chain.isEmpty() ? selftestModes.first().chain : config.chain;
     setup.chainName = QStringLiteral("默认");
-    setup.modes = buildModeList(config);
+    setup.modes = selftestModes;
 
     HostSession session;
     QString error;
@@ -1128,7 +1208,13 @@ void pumpEvents(int rounds, int sleepMs = 5)
 
 int runP1Selftest(const Options& options, const Config& config)
 {
+    struct AlarmGuard {
+        explicit AlarmGuard(unsigned int sec) { ::alarm(sec); }
+        ~AlarmGuard() { ::alarm(0); }
+    } alarmGuard(30);
+
     Q_UNUSED(options);
+    Q_UNUSED(config);
     bool pass = true;
     auto report = [&pass](bool ok, const char* what) {
         std::printf("%s %s\n", ok ? "[ok]" : "[FAIL]", what);
@@ -1167,14 +1253,19 @@ int runP1Selftest(const Options& options, const Config& config)
                 targetRect.height(), targetRect.x(), targetRect.y(), kP1Border);
     std::fflush(stdout);
 
+    ChainEntry p1Entry;
+    p1Entry.effect = QStringLiteral("Bilinear");
+    const QVector<ChainEntry> p1Chain = {p1Entry};
+    const QVector<Mode> p1Modes = {{QStringLiteral("默认"), p1Chain}};
+
     HostSession::Setup setup;
     setup.target = targetId;
     setup.targetRect = targetRect;
     setup.overlayGeometry = QGuiApplication::primaryScreen()->geometry();
     setup.title = QStringLiteral("ws-p1-selftest");
-    setup.chain = config.chain;
+    setup.chain = p1Chain;
     setup.chainName = QStringLiteral("默认");
-    setup.modes = buildModeList(config);
+    setup.modes = p1Modes;
 
     // ---- 1) 裁剪：先无裁剪取证，再运行中开裁剪 ----
     {

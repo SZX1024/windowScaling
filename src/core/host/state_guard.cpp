@@ -13,6 +13,8 @@
 
 #include <X11/Xlib.h>
 
+#include <cerrno>
+#include <csignal>
 #include <unistd.h>
 
 #include <cstdio>
@@ -168,6 +170,32 @@ bool clearActiveScaleState()
     return QFile::remove(path);
 }
 
+namespace {
+
+bool isProcessAlive(qint64 pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    if (::kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH) {
+        return false;
+    }
+    QFile statFile(QStringLiteral("/proc/%1/stat").arg(pid));
+    if (statFile.open(QIODevice::ReadOnly)) {
+        const QByteArray statRaw = statFile.readAll();
+        const int rparen = statRaw.lastIndexOf(')');
+        if (rparen >= 0 && rparen + 2 < statRaw.size()) {
+            const char state = statRaw.at(rparen + 2);
+            if (state == 'Z' || state == 'X') {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 QString cleanStaleActiveScaleState()
 {
     g_notice.clear();
@@ -213,10 +241,15 @@ QString cleanStaleActiveScaleState()
     if (windowId == 0) {
         return finish(QStringLiteral("发现无法解析的残留状态文件 %1，已删除").arg(path));
     }
-    if (pid == static_cast<qint64>(::getpid())) {
-        // 同一进程写下的文件（理论上不会发生），不动它。
+    if (pid == static_cast<qint64>(::getpid()) || isProcessAlive(pid)) {
+        // 同一进程或仍在运行中的另一个 ws 实例正在持有，绝不能误删状态或剥离目标窗 BELOW。
         g_notice.clear();
         return QString();
+    }
+    if (!belowSet) {
+        return finish(QStringLiteral("上次放大异常退出（pid %1）；BELOW 未置位，已清除残留状态文件 %2")
+                          .arg(pid)
+                          .arg(path));
     }
 
     Display* dpy = XOpenDisplay(nullptr);

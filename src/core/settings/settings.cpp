@@ -2,6 +2,7 @@
 
 #include "profile_matcher.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -143,9 +144,20 @@ QJsonObject profileToJson(const Profile& profile)
     object.insert(QStringLiteral("autoScale"), profile.autoScale);
     object.insert(QStringLiteral("initialWindowedScale"), profile.initialWindowedScale);
     object.insert(QStringLiteral("customWindowedScale"), profile.customWindowedScale);
+    object.insert(QStringLiteral("scaleMode"), profile.scaleMode);
+    object.insert(QStringLiteral("multiMonitorMode"), profile.multiMonitorMode);
     object.insert(QStringLiteral("croppingEnabled"), profile.croppingEnabled);
     object.insert(QStringLiteral("cropping"), croppingToJson(profile.cropping));
     object.insert(QStringLiteral("outputAlignment"), profile.outputAlignment);
+    object.insert(QStringLiteral("is3DGameMode"), profile.is3DGameMode);
+    object.insert(QStringLiteral("captureTitleBar"), profile.captureTitleBar);
+    object.insert(QStringLiteral("duplicateFrameDetectionMode"), profile.duplicateFrameDetectionMode);
+    object.insert(QStringLiteral("drawCursor"), profile.drawCursor);
+    object.insert(QStringLiteral("cursorScaling"), profile.cursorScaling);
+    object.insert(QStringLiteral("cursorInterpolationMode"), profile.cursorInterpolationMode);
+    object.insert(QStringLiteral("adjustCursorSpeed"), profile.adjustCursorSpeed);
+    object.insert(QStringLiteral("autoHideCursor"), profile.autoHideCursor);
+    object.insert(QStringLiteral("autoHideCursorDelay"), profile.autoHideCursorDelay);
     object.insert(QStringLiteral("frameRateLimitEnabled"), profile.frameRateLimitEnabled);
     object.insert(QStringLiteral("maxFrameRate"), profile.maxFrameRate);
     return object;
@@ -175,12 +187,38 @@ Profile profileFromJson(const QJsonObject& object)
     }
     profile.customWindowedScale =
         object.value(QStringLiteral("customWindowedScale")).toDouble(1.25);
+    const QString scaleMode = object.value(QStringLiteral("scaleMode")).toString().trimmed().toLower();
+    if (scaleMode == QLatin1String("fit") || scaleMode == QLatin1String("integer")
+        || scaleMode == QLatin1String("stretch")) {
+        profile.scaleMode = scaleMode;
+    }
+    const QString multiMonitor = object.value(QStringLiteral("multiMonitorMode")).toString().trimmed().toLower();
+    if (multiMonitor == QLatin1String("closest") || multiMonitor == QLatin1String("intersected")
+        || multiMonitor == QLatin1String("all")) {
+        profile.multiMonitorMode = multiMonitor;
+    }
     profile.croppingEnabled = object.value(QStringLiteral("croppingEnabled")).toBool(false);
     profile.cropping = croppingFromJson(object.value(QStringLiteral("cropping")).toObject());
     const QString alignment = object.value(QStringLiteral("outputAlignment")).toString().trimmed();
     if (!alignment.isEmpty()) {
         profile.outputAlignment = alignment;
     }
+    profile.is3DGameMode = object.value(QStringLiteral("is3DGameMode")).toBool(false);
+    profile.captureTitleBar = object.value(QStringLiteral("captureTitleBar")).toBool(false);
+    const QString dupMode = object.value(QStringLiteral("duplicateFrameDetectionMode")).toString().trimmed().toLower();
+    if (dupMode == QLatin1String("dynamic") || dupMode == QLatin1String("always")
+        || dupMode == QLatin1String("never")) {
+        profile.duplicateFrameDetectionMode = dupMode;
+    }
+    profile.drawCursor = object.value(QStringLiteral("drawCursor")).toBool(false);
+    profile.cursorScaling = qBound(0.0, object.value(QStringLiteral("cursorScaling")).toDouble(0.0), 8.0);
+    const QString interp = object.value(QStringLiteral("cursorInterpolationMode")).toString().trimmed().toLower();
+    if (interp == QLatin1String("nearest") || interp == QLatin1String("bilinear")) {
+        profile.cursorInterpolationMode = interp;
+    }
+    profile.adjustCursorSpeed = object.value(QStringLiteral("adjustCursorSpeed")).toBool(true);
+    profile.autoHideCursor = object.value(QStringLiteral("autoHideCursor")).toBool(false);
+    profile.autoHideCursorDelay = qBound(0.5, object.value(QStringLiteral("autoHideCursorDelay")).toDouble(3.0), 30.0);
     profile.frameRateLimitEnabled =
         object.value(QStringLiteral("frameRateLimitEnabled")).toBool(false);
     profile.maxFrameRate = object.value(QStringLiteral("maxFrameRate")).toInt(60);
@@ -231,7 +269,26 @@ Shortcuts shortcutsFromJson(const QJsonObject& object)
 
 } // namespace
 
-QString configDirectory()
+namespace {
+
+bool g_portableModeFlag = false;
+
+QString envPortableDir()
+{
+    return qEnvironmentVariable("WSCALING_PORTABLE_DIR").trimmed();
+}
+
+QString legacyPortableFlagPath()
+{
+    return QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(QStringLiteral("portable.flag"));
+}
+
+QString portableMarkerPath()
+{
+    return QDir(portableRootDirectory()).absoluteFilePath(QStringLiteral(".portable"));
+}
+
+QString xdgConfigDirectory()
 {
     QString base = qEnvironmentVariable("XDG_CONFIG_HOME").trimmed();
     if (base.isEmpty()) {
@@ -240,9 +297,174 @@ QString configDirectory()
     return QDir(base).absoluteFilePath(QStringLiteral("windowScaling"));
 }
 
+} // namespace
+
+void setPortableModeFlag(bool forced)
+{
+    g_portableModeFlag = forced;
+}
+
+QString portableRootDirectory()
+{
+    const QString overrideDir = envPortableDir();
+    if (!overrideDir.isEmpty()) {
+        return QDir(overrideDir).absolutePath();
+    }
+    return QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(QStringLiteral("portable"));
+}
+
+bool isPortableMode()
+{
+    return g_portableModeFlag
+           || QFileInfo::exists(legacyPortableFlagPath())
+           || QFileInfo::exists(portableMarkerPath());
+}
+
+bool setPortableMode(bool enabled, QString* error)
+{
+    const QString root = portableRootDirectory();
+    const QString marker = portableMarkerPath();
+    if (enabled) {
+        if (!QDir().mkpath(root)) {
+            if (error) {
+                *error = QStringLiteral("无法创建便携目录 %1").arg(root);
+            }
+            return false;
+        }
+        QFile file(marker);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            if (error) {
+                *error = QStringLiteral("无法写入便携标记 %1").arg(marker);
+            }
+            return false;
+        }
+        file.write("portable\n");
+        file.close();
+        const QString xdgConfig = QDir(xdgConfigDirectory()).absoluteFilePath(QStringLiteral("config.json"));
+        const QString portableConfig = QDir(root).absoluteFilePath(QStringLiteral("config.json"));
+        if (QFileInfo::exists(xdgConfig) && !QFileInfo::exists(portableConfig)) {
+            QFile::copy(xdgConfig, portableConfig);
+        }
+        return true;
+    }
+
+    if (QFileInfo::exists(marker) && !QFile::remove(marker)) {
+        if (error) {
+            *error = QStringLiteral("无法删除便携标记 %1").arg(marker);
+        }
+        return false;
+    }
+    const QString legacyFlag = legacyPortableFlagPath();
+    if (QFileInfo::exists(legacyFlag) && !QFile::remove(legacyFlag)) {
+        if (error) {
+            *error = QStringLiteral("无法删除便携标记 %1").arg(legacyFlag);
+        }
+        return false;
+    }
+    g_portableModeFlag = false;
+    return true;
+}
+
+QString configDirectory()
+{
+    if (isPortableMode()) {
+        return portableRootDirectory();
+    }
+    return xdgConfigDirectory();
+}
+
 QString settingsFilePath()
 {
     return QDir(configDirectory()).absoluteFilePath(QStringLiteral("config.json"));
+}
+
+QString logDirectory()
+{
+    if (isPortableMode()) {
+        return QDir(portableRootDirectory()).absoluteFilePath(QStringLiteral("logs"));
+    }
+    QString base = qEnvironmentVariable("XDG_DATA_HOME").trimmed();
+    if (base.isEmpty()) {
+        base = QDir::homePath() + QStringLiteral("/.local/share");
+    }
+    return QDir(base).absoluteFilePath(QStringLiteral("windowScaling/logs"));
+}
+
+QString portableShaderCacheDirectory()
+{
+    if (!isPortableMode()) {
+        return QString();
+    }
+    return QDir(portableRootDirectory()).absoluteFilePath(QStringLiteral("shader-cache"));
+}
+
+QString autostartFilePath()
+{
+    QString base = qEnvironmentVariable("XDG_CONFIG_HOME").trimmed();
+    if (base.isEmpty()) {
+        base = QDir::homePath() + QStringLiteral("/.config");
+    }
+    return QDir(base).absoluteFilePath(QStringLiteral("autostart/windowScaling.desktop"));
+}
+
+bool isAutostartEnabled()
+{
+    return QFileInfo::exists(autostartFilePath());
+}
+
+bool setAutostartEnabled(bool enabled, const QString& execPath, QString* error)
+{
+    const QString path = autostartFilePath();
+    if (!enabled) {
+        if (!QFileInfo::exists(path)) {
+            return true;
+        }
+        if (!QFile::remove(path)) {
+            if (error) {
+                *error = QStringLiteral("无法删除自启项 %1").arg(path);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+        if (error) {
+            *error = QStringLiteral("无法创建自启目录 %1").arg(QFileInfo(path).absolutePath());
+        }
+        return false;
+    }
+    QString exe = execPath.trimmed();
+    if (exe.isEmpty()) {
+        exe = QCoreApplication::applicationFilePath();
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        if (error) {
+            *error = QStringLiteral("无法写入自启项 %1").arg(path);
+        }
+        return false;
+    }
+    const QByteArray desktop =
+        QStringLiteral("[Desktop Entry]\n"
+                       "Type=Application\n"
+                       "Version=1.0\n"
+                       "Name=windowScaling\n"
+                       "Comment=Magpie-compatible window upscaler for Linux\n"
+                       "Exec=\"%1\" --tray\n"
+                       "Terminal=false\n"
+                       "Categories=Utility;\n"
+                       "X-GNOME-Autostart-enabled=true\n")
+            .arg(exe)
+            .toUtf8();
+    file.write(desktop);
+    if (!file.commit()) {
+        if (error) {
+            *error = QStringLiteral("保存自启项 %1 失败：%2").arg(path, file.errorString());
+        }
+        return false;
+    }
+    return true;
 }
 
 QVector<ScalingMode> builtinScalingModes()
@@ -336,6 +558,9 @@ QJsonObject settingsToJson(const AppSettings& settings)
     root.insert(QStringLiteral("language"), settings.language);
     root.insert(QStringLiteral("theme"), settings.theme);
     root.insert(QStringLiteral("showTray"), settings.showTray);
+    root.insert(QStringLiteral("autoScaleEnabled"), settings.autoScaleEnabled);
+    root.insert(QStringLiteral("firstRunCompleted"), settings.firstRunCompleted);
+    root.insert(QStringLiteral("launchAtStartup"), settings.launchAtStartup);
     root.insert(QStringLiteral("countdownSeconds"), settings.countdownSeconds);
     root.insert(QStringLiteral("shortcuts"), shortcutsToJson(settings.shortcuts));
     root.insert(QStringLiteral("minFrameRate"), settings.minFrameRate);
@@ -392,6 +617,9 @@ bool settingsFromJson(const QJsonObject& root, AppSettings* out, QString* error)
         settings.theme = theme;
     }
     settings.showTray = root.value(QStringLiteral("showTray")).toBool(settings.showTray);
+    settings.autoScaleEnabled = root.value(QStringLiteral("autoScaleEnabled")).toBool(false);
+    settings.firstRunCompleted = root.value(QStringLiteral("firstRunCompleted")).toBool(false);
+    settings.launchAtStartup = root.value(QStringLiteral("launchAtStartup")).toBool(false);
     settings.countdownSeconds = qBound(1, root.value(QStringLiteral("countdownSeconds"))
                                               .toInt(settings.countdownSeconds), 5);
     settings.shortcuts = shortcutsFromJson(root.value(QStringLiteral("shortcuts")).toObject());
@@ -608,6 +836,95 @@ QStringList scalingModeNames(const AppSettings& settings)
         names.append(mode.name);
     }
     return names;
+}
+
+QJsonObject exportScalingModesJson(const QVector<ScalingMode>& modes)
+{
+    QJsonObject root;
+    root.insert(QStringLiteral("format"), QStringLiteral("windowScaling-modes"));
+    root.insert(QStringLiteral("version"), 1);
+    QJsonArray array;
+    for (const ScalingMode& mode : modes) {
+        QJsonObject obj;
+        obj.insert(QStringLiteral("name"), mode.name);
+        obj.insert(QStringLiteral("description"), mode.description);
+        obj.insert(QStringLiteral("effects"), effectsToJson(mode.effects));
+        array.append(obj);
+    }
+    root.insert(QStringLiteral("scalingModes"), array);
+    return root;
+}
+
+bool importScalingModesJson(const QByteArray& json, QVector<ScalingMode>* outModes, QString* error)
+{
+    if (!outModes) {
+        return false;
+    }
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (error) {
+            *error = QStringLiteral("JSON 解析失败：%1").arg(parseError.errorString());
+        }
+        return false;
+    }
+    const QJsonValue modesVal = doc.object().value(QStringLiteral("scalingModes"));
+    if (!modesVal.isArray()) {
+        if (error) {
+            *error = QStringLiteral("缺少 scalingModes 数组");
+        }
+        return false;
+    }
+    QVector<ScalingMode> parsed;
+    for (const QJsonValue& item : modesVal.toArray()) {
+        if (!item.isObject()) {
+            continue;
+        }
+        const QJsonObject obj = item.toObject();
+        ScalingMode mode;
+        mode.name = obj.value(QStringLiteral("name")).toString().trimmed();
+        if (mode.name.isEmpty()) {
+            continue;
+        }
+        mode.description = obj.value(QStringLiteral("description")).toString().trimmed();
+        mode.effects = effectsFromJson(obj.value(QStringLiteral("effects")));
+        parsed.append(mode);
+    }
+    if (parsed.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("未包含有效的缩放模式");
+        }
+        return false;
+    }
+    *outModes = parsed;
+    return true;
+}
+
+void mergeImportedScalingModes(AppSettings* settings, const QVector<ScalingMode>& imported,
+                               bool overwriteExisting)
+{
+    if (!settings) {
+        return;
+    }
+    for (const ScalingMode& mode : imported) {
+        if (mode.name.isEmpty()) {
+            continue;
+        }
+        int existing = -1;
+        for (int i = 0; i < settings->scalingModes.size(); ++i) {
+            if (settings->scalingModes.at(i).name == mode.name) {
+                existing = i;
+                break;
+            }
+        }
+        if (existing >= 0) {
+            if (overwriteExisting) {
+                settings->scalingModes[existing] = mode;
+            }
+        } else {
+            settings->scalingModes.append(mode);
+        }
+    }
 }
 
 } // namespace ws::settings

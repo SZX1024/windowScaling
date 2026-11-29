@@ -41,7 +41,7 @@ SamplerState sam;
 //!DESC 去色带（在阈值内混合环形邻域，抑制渐变色块）
 //!IN INPUT
 //!OUT OUTPUT
-//!BLOCK_SIZE 16, 16
+//!BLOCK_SIZE 8, 8
 //!NUM_THREADS 8, 8, 1
 void Pass1(uint2 blockStart, uint3 threadId)
 {

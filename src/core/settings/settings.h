@@ -47,7 +47,18 @@ struct Profile {
     QString autoScale = QStringLiteral("disabled"); //!< disabled | fullscreen | windowed
     QString initialWindowedScale = QStringLiteral("auto"); //!< auto | 1.25 | 1.5 | 2 | custom
     double customWindowedScale = 1.25;
+    QString scaleMode = QStringLiteral("fit"); //!< fit | integer | stretch
+    QString multiMonitorMode = QStringLiteral("closest"); //!< closest | intersected | all
     QString outputAlignment = QStringLiteral("center");
+    bool is3DGameMode = false;
+    bool captureTitleBar = false;
+    QString duplicateFrameDetectionMode = QStringLiteral("dynamic"); //!< dynamic | always | never
+    bool drawCursor = false;
+    double cursorScaling = 0.0; //!< 0 = 跟随画面缩放比例
+    QString cursorInterpolationMode = QStringLiteral("nearest"); //!< nearest | bilinear
+    bool adjustCursorSpeed = true;
+    bool autoHideCursor = false;
+    double autoHideCursorDelay = 3.0;
     bool croppingEnabled = false;
     Cropping cropping;
     bool frameRateLimitEnabled = false;
@@ -72,6 +83,9 @@ struct AppSettings {
     QString language = QStringLiteral("zh-hans");
     QString theme = QStringLiteral("system"); //!< system | light | dark
     bool showTray = true;
+    bool autoScaleEnabled = false;
+    bool firstRunCompleted = false;
+    bool launchAtStartup = false;
     int countdownSeconds = 3;
     Shortcuts shortcuts;
     int minFrameRate = 10;
@@ -133,5 +147,23 @@ const ScalingMode* scalingModeFor(const AppSettings& settings, const QString& na
 
 //! 链节点 -> host 层的 ChainEntry 视图（含 GAP-001 的 scalingType/scale）。
 QStringList scalingModeNames(const AppSettings& settings);
+
+QJsonObject exportScalingModesJson(const QVector<ScalingMode>& modes);
+bool importScalingModesJson(const QByteArray& json, QVector<ScalingMode>* outModes,
+                            QString* error = nullptr);
+void mergeImportedScalingModes(AppSettings* settings, const QVector<ScalingMode>& imported,
+                               bool overwriteExisting = true);
+
+void setPortableModeFlag(bool forced);
+QString portableRootDirectory();
+bool isPortableMode();
+bool setPortableMode(bool enabled, QString* error = nullptr);
+QString logDirectory();
+QString portableShaderCacheDirectory();
+
+QString autostartFilePath();
+bool isAutostartEnabled();
+bool setAutostartEnabled(bool enabled, const QString& execPath = QString(),
+                         QString* error = nullptr);
 
 } // namespace ws::settings

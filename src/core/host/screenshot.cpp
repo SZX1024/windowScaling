@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -319,6 +320,59 @@ ScreenshotResult Screenshot::save(const QImage& finalFrame, const QString& dir,
     result.path = path;
     result.directory = wanted;
     return result;
+}
+
+bool Screenshot::saveDds(const QImage& image, const QString& path)
+{
+    if (image.isNull() || path.isEmpty()) {
+        return false;
+    }
+    const QImage rgba = image.convertToFormat(QImage::Format_RGBA8888);
+    const quint32 w = static_cast<quint32>(rgba.width());
+    const quint32 h = static_cast<quint32>(rgba.height());
+    if (w == 0 || h == 0) {
+        return false;
+    }
+
+    const QFileInfo info(path);
+    if (!QDir().mkpath(info.absolutePath())) {
+        return false;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+
+    char header[128];
+    std::memset(header, 0, sizeof(header));
+    std::memcpy(header, "DDS ", 4);
+    auto put32 = [&header](int off, quint32 val) {
+        std::memcpy(header + off, &val, sizeof(val));
+    };
+    put32(4, 124);                // dwSize
+    put32(8, 0x0000100Fu);        // DDSD_CAPS | HEIGHT | WIDTH | PIXELFORMAT | PITCH
+    put32(12, h);
+    put32(16, w);
+    put32(20, w * 4u);            // dwPitchOrLinearSize
+    put32(76, 32);                // ddspf.dwSize
+    put32(80, 0x00000041u);       // DDPF_RGB | DDPF_ALPHAPIXELS
+    put32(88, 32);                // dwRGBBitCount
+    put32(92, 0x000000FFu);       // R mask
+    put32(96, 0x0000FF00u);       // G mask
+    put32(100, 0x00FF0000u);      // B mask
+    put32(104, 0xFF000000u);      // A mask
+    put32(108, 0x00001000u);      // DDSCAPS_TEXTURE
+
+    if (file.write(header, sizeof(header)) != sizeof(header)) {
+        return false;
+    }
+    for (int y = 0; y < rgba.height(); ++y) {
+        const qint64 rowBytes = static_cast<qint64>(w) * 4;
+        if (file.write(reinterpret_cast<const char*>(rgba.constScanLine(y)), rowBytes) != rowBytes) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int Screenshot::selfTest(const QString& outputDir)

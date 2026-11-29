@@ -17,6 +17,7 @@
 #include <QOpenGLVersionFunctionsFactory>
 #include <QOpenGLVertexArrayObject>
 #include <QPainter>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -30,9 +31,12 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
-// Xlib 的 <X11/X.h> 把 Always 定义成宏，会撞上本文件的 ToolbarState::Always；本文件不用该宏。
+// Xlib 的 <X11/X.h> 把 Always / CursorShape 定义成宏，会撞上 Qt::CursorShape 与 ToolbarState::Always；本文件不用这些宏。
 #ifdef Always
 #undef Always
+#endif
+#ifdef CursorShape
+#undef CursorShape
 #endif
 
 namespace {
@@ -57,16 +61,17 @@ void main() { fragColor = texture(uTex, vTex); }
 
 int xButtonOf(Qt::MouseButton button)
 {
-    return button == Qt::LeftButton ? 1 : button == Qt::RightButton ? 2
-                                                                  : button == Qt::MiddleButton ? 3 : 0;
+    return button == Qt::LeftButton ? 1
+                                    : (button == Qt::MiddleButton ? 2
+                                                                  : (button == Qt::RightButton ? 3 : 0));
 }
 
 unsigned int xStateOf(Qt::MouseButtons buttons)
 {
     unsigned int state = 0;
     state |= (buttons & Qt::LeftButton) ? Button1Mask : 0;
-    state |= (buttons & Qt::RightButton) ? Button2Mask : 0;
-    state |= (buttons & Qt::MiddleButton) ? Button3Mask : 0;
+    state |= (buttons & Qt::MiddleButton) ? Button2Mask : 0;
+    state |= (buttons & Qt::RightButton) ? Button3Mask : 0;
     return state;
 }
 
@@ -138,6 +143,43 @@ void Pass1(uint2 blockStart, uint3 threadId)
 
 } // namespace
 
+QString RenderGLWidget::scaleModeName(ScaleMode mode)
+{
+    switch (mode) {
+    case ScaleMode::Fit:
+        return QStringLiteral("Fit");
+    case ScaleMode::Integer:
+        return QStringLiteral("Integer");
+    case ScaleMode::Stretch:
+        return QStringLiteral("Stretch");
+    }
+    return QStringLiteral("Fit");
+}
+
+bool RenderGLWidget::scaleModeFromName(const QString& name, ScaleMode* out)
+{
+    const QString lower = name.trimmed().toLower();
+    if (lower == QLatin1String("fit")) {
+        if (out) {
+            *out = ScaleMode::Fit;
+        }
+        return true;
+    }
+    if (lower == QLatin1String("integer")) {
+        if (out) {
+            *out = ScaleMode::Integer;
+        }
+        return true;
+    }
+    if (lower == QLatin1String("stretch") || lower == QLatin1String("fill")) {
+        if (out) {
+            *out = ScaleMode::Stretch;
+        }
+        return true;
+    }
+    return false;
+}
+
 RenderGLWidget::RenderGLWidget(QWidget* parent)
     : QOpenGLWidget(parent)
 {
@@ -148,6 +190,15 @@ RenderGLWidget::RenderGLWidget(QWidget* parent)
     setAttribute(Qt::WA_AcceptTouchEvents, true);
     m_clock.start();
     m_presentClock.start();
+    m_cursorOverlay = std::make_unique<ws::CursorOverlay>();
+    m_cursorHideTimer = new QTimer(this);
+    m_cursorHideTimer->setSingleShot(true);
+    connect(m_cursorHideTimer, &QTimer::timeout, this, [this] {
+        m_cursorAutoHidden = true;
+        m_overlayOnlyRepaint = true;
+        updateCursorShape();
+        update();
+    });
     m_checksPending = qgetenv("WSCALING_ALIGN_TEST") == "1";
 
     // 诊断用限帧覆盖（与 WSCALING_SYNC_TIMING 同性质）；界面路径随后会用配置档值覆盖它。
@@ -172,6 +223,12 @@ RenderGLWidget::~RenderGLWidget()
         m_gl->glDeleteTextures(1, &m_texture);
         m_texture = 0;
     }
+    if ((m_pbos[0] != 0 || m_pbos[1] != 0) && m_gl) {
+        m_gl->glDeleteBuffers(2, m_pbos);
+    }
+    m_pbos[0] = 0;
+    m_pbos[1] = 0;
+    m_pboSize = 0;
     delete m_vbo;
     m_vbo = nullptr;
     delete m_vao;
@@ -210,17 +267,27 @@ void RenderGLWidget::initializeGL()
     m_texture = 0;
     m_textureWidth = 0;
     m_textureHeight = 0;
+    m_pbos[0] = 0;
+    m_pbos[1] = 0;
+    m_pboIndex = 0;
+    m_pboSize = 0;
+    m_hudCache = QImage();
+    m_hudCacheKey.clear();
+    m_hudCacheDpr = 0.0;
     m_lastTexture = 0;
     m_outputSize = QSize();
     m_chainDirty = true; // 上下文重建后效果链必须重新下发
+    m_compileNoticeShown = false;
 
     m_pipeline = std::make_unique<magpiefx::Pipeline>();
     m_pipeline->setCatalog(magpiefx::scanDefaultDirectories());
     m_pipeline->setFullscreen(true);
     m_pipeline->setOutputAlignment(m_alignment);
+    m_pipeline->setInlineParams(m_inlineParams);
     buildProgram();
     m_presentClock.restart();
     m_lastStatsNs = 0;
+    m_lastPresentNs = 0;
     m_forceRepaint = true;
 }
 
@@ -283,10 +350,24 @@ void RenderGLWidget::setChain(const QVector<magpiefx::EffectOption>& chain,
     m_pendingChain = chain;
     m_chainName = chainName;
     m_chainDirty = true;
+    m_compileNoticeShown = false;
     m_pipelineErrors.clear();
     m_lastTexture = 0;
     m_forceRepaint = true;
     computeDest();
+    update();
+}
+
+void RenderGLWidget::setInlineParams(bool on)
+{
+    if (m_inlineParams == on) {
+        return;
+    }
+    m_inlineParams = on;
+    if (m_pipeline) {
+        m_pipeline->setInlineParams(on);
+    }
+    m_forceRepaint = true;
     update();
 }
 
@@ -322,6 +403,41 @@ void RenderGLWidget::setCropMargins(const QMargins& margins)
     update();
 }
 
+void RenderGLWidget::setClientOffset(const QPoint& offset)
+{
+    if (m_clientOffset == offset) {
+        return;
+    }
+    m_clientOffset = offset;
+    m_forceRepaint = true;
+    update();
+}
+
+void RenderGLWidget::setCursorConfig(const ws::CursorConfig& config)
+{
+    if (!m_cursorOverlay) {
+        m_cursorOverlay = std::make_unique<ws::CursorOverlay>();
+    }
+    m_cursorOverlay->setConfig(config);
+    m_cursorAutoHidden = false;
+    if (m_cursorHideTimer) {
+        if (config.enabled && config.autoHide && m_pointerInside) {
+            m_cursorHideTimer->start(
+                qRound(m_cursorOverlay->config().autoHideDelaySec * 1000.0));
+        } else {
+            m_cursorHideTimer->stop();
+        }
+    }
+    updateCursorShape();
+    m_overlayOnlyRepaint = true;
+    update();
+}
+
+ws::CursorConfig RenderGLWidget::cursorConfig() const
+{
+    return m_cursorOverlay ? m_cursorOverlay->config() : ws::CursorConfig{};
+}
+
 void RenderGLWidget::setWindowed(bool windowed)
 {
     if (m_windowed == windowed) {
@@ -353,6 +469,11 @@ void RenderGLWidget::setFrameRateLimit(bool enabled, int maxFps)
         m_forceRepaint = true;
         update();
     }
+}
+
+void RenderGLWidget::setMinFrameRate(int fps)
+{
+    m_minFps = qBound(0, fps, 120);
 }
 
 void RenderGLWidget::setOutputAlignment(Alignment alignment)
@@ -412,6 +533,17 @@ QImage RenderGLWidget::takeOutputFrame()
     return image;
 }
 
+QVector<magpiefx::PassCapture> RenderGLWidget::takePassFrames()
+{
+    QVector<magpiefx::PassCapture> captures;
+    if (context() && m_pipeline && m_gl && m_texture != 0 && !m_src.isEmpty()) {
+        makeCurrent();
+        m_pipeline->capturePassOutputs(m_gl, m_texture, m_src, &captures);
+        doneCurrent();
+    }
+    return captures;
+}
+
 QString RenderGLWidget::stageSummary() const
 {
     if (!m_pipeline) {
@@ -451,9 +583,55 @@ void RenderGLWidget::simulateTouchForTest(int phase, const QPoint& local)
     dispatchTouchPhase(phase, local);
 }
 
+void RenderGLWidget::simulateMultiTouchForTest(int gesture, const QPoint& local, double arg)
+{
+    if (!m_touchEnabled) {
+        m_touchEnabled = true;
+    }
+    const QPoint game = mapToGame(local);
+    switch (gesture) {
+    case 0: // 双指轻触 -> 右键单击
+        emit pointerButton(3, true, game, 0);
+        emit pointerButton(3, false, game, 0);
+        break;
+    case 1: { // 双指竖直滑动 -> 滚轮
+        const int steps = int(arg / 24.0);
+        if (steps != 0) {
+            emit pointerWheel(qAbs(steps), steps < 0, game, 0);
+        }
+        break;
+    }
+    case 2: // 双指捏合 -> 窗口缩放
+        if (arg > 0.0) {
+            emit pinchZoom(arg);
+        }
+        break;
+    case 3: // TouchCancel -> 若主触点活跃则补发抬起
+        if (m_touchInProgress) {
+            dispatchTouchPhase(2, m_touchPos.toPoint());
+        }
+        m_twoFingerActive = false;
+        m_touchPrimaryId = -1;
+        break;
+    default:
+        break;
+    }
+}
+
 bool RenderGLWidget::event(QEvent* event)
 {
     switch (event->type()) {
+    case QEvent::TouchCancel: {
+        if (m_touchInProgress) {
+            dispatchTouchPhase(2, m_touchPos.toPoint());
+        }
+        m_touchPrimaryId = -1;
+        m_twoFingerActive = false;
+        m_twoFingerMoved = false;
+        m_twoFingerScrollAccum = 0.0;
+        event->accept();
+        return true;
+    }
     case QEvent::TouchBegin:
     case QEvent::TouchUpdate:
     case QEvent::TouchEnd: {
@@ -461,14 +639,95 @@ bool RenderGLWidget::event(QEvent* event)
             break;
         }
         auto* touch = static_cast<QTouchEvent*>(event);
-        // 只跟第一根手指（多点不支持，见 Injector::touch* 的说明）。
-        if (!touch->points().isEmpty()) {
-            m_touchPos = touch->points().first().position();
+        const QList<QEventPoint>& pts = touch->points();
+
+        int activeCount = 0;
+        QVector<const QEventPoint*> activePts;
+        activePts.reserve(pts.size());
+        for (const QEventPoint& pt : pts) {
+            if (pt.state() != QEventPoint::Released) {
+                ++activeCount;
+                activePts.append(&pt);
+            }
         }
-        const int phase = event->type() == QEvent::TouchBegin
-                              ? 0
-                              : (event->type() == QEvent::TouchEnd ? 2 : 1);
-        dispatchTouchPhase(phase, m_touchPos.toPoint());
+
+        if (activeCount >= 2 || (m_twoFingerActive && pts.size() >= 2 && event->type() == QEvent::TouchEnd)) {
+            if (m_touchInProgress) {
+                dispatchTouchPhase(2, m_touchPos.toPoint());
+                m_touchPrimaryId = -1;
+            }
+            const QPointF p0 = pts.at(0).position();
+            const QPointF p1 = pts.at(1).position();
+            const QPointF center = (p0 + p1) * 0.5;
+            const double dist = QLineF(p0, p1).length();
+
+            if (!m_twoFingerActive) {
+                m_twoFingerActive = true;
+                m_twoFingerStartNs = m_presentClock.nsecsElapsed();
+                m_twoFingerStartCenter = center;
+                m_twoFingerLastCenter = center;
+                m_twoFingerStartDist = dist;
+                m_twoFingerLastDist = dist;
+                m_twoFingerScrollAccum = 0.0;
+                m_twoFingerMoved = false;
+            } else if (event->type() == QEvent::TouchUpdate) {
+                if (QLineF(center, m_twoFingerStartCenter).length() >= 15.0) {
+                    m_twoFingerMoved = true;
+                }
+                if (m_windowed && m_twoFingerLastDist > 1.0
+                    && qAbs(dist - m_twoFingerStartDist) >= 18.0) {
+                    const double factor = qBound(0.5, dist / m_twoFingerLastDist, 2.0);
+                    m_twoFingerLastDist = dist;
+                    m_twoFingerMoved = true;
+                    emit pinchZoom(factor);
+                } else {
+                    m_twoFingerScrollAccum += center.y() - m_twoFingerLastCenter.y();
+                    const int stepPx = 24;
+                    while (qAbs(m_twoFingerScrollAccum) >= stepPx) {
+                        const bool up = m_twoFingerScrollAccum < 0.0;
+                        m_twoFingerScrollAccum += up ? stepPx : -stepPx;
+                        m_twoFingerMoved = true;
+                        emit pointerWheel(1, up, mapToGame(center.toPoint()), 0);
+                    }
+                }
+                m_twoFingerLastCenter = center;
+            }
+
+            if (activeCount == 0 || event->type() == QEvent::TouchEnd) {
+                const qint64 heldMs = (m_presentClock.nsecsElapsed() - m_twoFingerStartNs) / 1000000LL;
+                if (!m_twoFingerMoved && heldMs < 250) {
+                    const QPoint game = mapToGame(center.toPoint());
+                    emit pointerButton(3, true, game, 0);
+                    emit pointerButton(3, false, game, 0);
+                }
+                m_twoFingerActive = false;
+                m_twoFingerMoved = false;
+                m_twoFingerScrollAccum = 0.0;
+            }
+            event->accept();
+            return true;
+        }
+
+        if (!pts.isEmpty()) {
+            const QEventPoint* chosen = &pts.first();
+            for (const QEventPoint& pt : pts) {
+                if (pt.id() == m_touchPrimaryId) {
+                    chosen = &pt;
+                    break;
+                }
+            }
+            if (event->type() == QEvent::TouchBegin) {
+                m_touchPrimaryId = chosen->id();
+            }
+            m_touchPos = chosen->position();
+            const int phase = event->type() == QEvent::TouchBegin
+                                  ? 0
+                                  : ((event->type() == QEvent::TouchEnd || activeCount == 0) ? 2 : 1);
+            dispatchTouchPhase(phase, m_touchPos.toPoint());
+            if (phase == 2) {
+                m_touchPrimaryId = -1;
+            }
+        }
         event->accept();
         return true;
     }
@@ -489,6 +748,7 @@ void RenderGLWidget::applyPendingChain()
     if (!m_pipeline) {
         return;
     }
+    m_pipeline->setInlineParams(m_inlineParams);
     m_pipeline->setChain(m_pendingChain);
     m_pipelineErrors = m_pipeline->errors();
 }
@@ -522,9 +782,48 @@ void RenderGLWidget::uploadFrame()
 
     m_gl->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     m_gl->glPixelStorei(GL_UNPACK_ROW_LENGTH, image.bytesPerLine() / 4);
-    // QImage::Format_RGB32 在小端机上按 B,G,R,0xFF 排列，直接以 GL_BGRA 上传。
-    m_gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image.width(), image.height(), GL_BGRA,
-                          GL_UNSIGNED_BYTE, image.constBits());
+    const qsizetype frameBytes =
+        static_cast<qsizetype>(image.bytesPerLine()) * static_cast<qsizetype>(image.height());
+    bool uploadedViaPbo = false;
+    if (frameBytes > 0) {
+        if (m_pbos[0] == 0 || m_pboSize < frameBytes) {
+            if (m_pbos[0] != 0 || m_pbos[1] != 0) {
+                m_gl->glDeleteBuffers(2, m_pbos);
+                m_pbos[0] = 0;
+                m_pbos[1] = 0;
+            }
+            m_gl->glGenBuffers(2, m_pbos);
+            for (int b = 0; b < 2; ++b) {
+                m_gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_pbos[b]);
+                m_gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, frameBytes, nullptr, GL_STREAM_DRAW);
+            }
+            m_gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            m_pboSize = frameBytes;
+            m_pboIndex = 0;
+        }
+        const unsigned int pbo = m_pbos[m_pboIndex];
+        if (pbo != 0) {
+            m_gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+            void* dst = m_gl->glMapBufferRange(
+                GL_PIXEL_UNPACK_BUFFER, 0, frameBytes,
+                GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+            if (dst) {
+                std::memcpy(dst, image.constBits(), static_cast<size_t>(frameBytes));
+                m_gl->glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+                // QImage::Format_RGB32 在小端机上按 B,G,R,0xFF 排列，直接以 GL_BGRA 上传。
+                m_gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image.width(), image.height(),
+                                      GL_BGRA, GL_UNSIGNED_BYTE, nullptr);
+                uploadedViaPbo = true;
+                m_pboIndex ^= 1;
+            }
+            m_gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        }
+    }
+    if (!uploadedViaPbo) {
+        // 回退路径：直接同步上传。
+        m_gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image.width(), image.height(), GL_BGRA,
+                              GL_UNSIGNED_BYTE, image.constBits());
+    }
     m_gl->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     m_gl->glBindTexture(GL_TEXTURE_2D, 0);
 }
@@ -535,6 +834,10 @@ QRect RenderGLWidget::destRectFor(const QSize& surface, Alignment alignment) con
     const int hei = surface.height();
     if (m_src.isEmpty() || wid <= 0 || hei <= 0) {
         return QRect();
+    }
+
+    if (m_scaleMode == ScaleMode::Stretch) {
+        return QRect(0, 0, wid, hei);
     }
 
     int dw = 0;
@@ -598,10 +901,10 @@ void RenderGLWidget::computeDest()
 
 namespace {
 
-//! 控件内坐标 -> 游戏窗口客户区坐标（含 GAP-003 裁剪偏移）：
-//! gameLocal = 裁剪偏移 + 归一化 x 裁剪后尺寸；黑边区 clamp 到画面边缘。
+//! 控件内坐标 -> 游戏窗口客户区坐标（含 GAP-003 裁剪偏移与标题栏客户区偏移）：
+//! gameLocal = max(0, 裁剪偏移 + 归一化 x 裁剪后尺寸 - 客户区偏移)；黑边区 clamp 到画面边缘。
 QPoint gameLocalFromLocal(const QRect& dest, const QSize& src, const QMargins& crop,
-                          const QPoint& local)
+                          const QPoint& clientOffset, const QPoint& local)
 {
     if (dest.isEmpty() || src.isEmpty()) {
         return QPoint(0, 0);
@@ -610,14 +913,15 @@ QPoint gameLocalFromLocal(const QRect& dest, const QSize& src, const QMargins& c
     const double v = qBound(0.0, double(local.y() - dest.y()) / double(dest.height()), 1.0);
     const int gx = qBound(0, int(u * (src.width() - 1) + 0.5), src.width() - 1);
     const int gy = qBound(0, int(v * (src.height() - 1) + 0.5), src.height() - 1);
-    return QPoint(crop.left() + gx, crop.top() + gy);
+    return QPoint(qMax(0, crop.left() + gx - clientOffset.x()),
+                  qMax(0, crop.top() + gy - clientOffset.y()));
 }
 
 } // namespace
 
 QPoint RenderGLWidget::mapToGame(const QPoint& local) const
 {
-    return gameLocalFromLocal(m_dest, m_src, m_crop, local);
+    return gameLocalFromLocal(m_dest, m_src, m_crop, m_clientOffset, local);
 }
 
 void RenderGLWidget::presentQuad(unsigned int texture, const QRect& dest, int surfaceWidth,
@@ -777,8 +1081,7 @@ void RenderGLWidget::paintHud(QPainter& painter)
     const int lineHeight = metrics.height();
 
     QStringList lines;
-    const QString mode = m_scaleMode == ScaleMode::Integer ? QStringLiteral("Integer")
-                                                           : QStringLiteral("Fit");
+    const QString mode = scaleModeName(m_scaleMode);
     lines << QStringLiteral("%1x%2 -> %3x%4  %5  对齐 %6")
                  .arg(m_src.width())
                  .arg(m_src.height())
@@ -839,20 +1142,37 @@ void RenderGLWidget::paintHud(QPainter& painter)
         lines << QStringLiteral("gl: %1").arg(m_renderer);
     }
 
-    int maxWidth = 0;
-    for (const QString& line : lines) {
-        maxWidth = qMax(maxWidth, metrics.horizontalAdvance(line));
+    const QString cacheKey = lines.join(QLatin1Char('\n'));
+    const qreal dpr = qMax<qreal>(1.0, devicePixelRatioF());
+    if (m_hudCache.isNull() || m_hudCacheKey != cacheKey || !qFuzzyCompare(m_hudCacheDpr, dpr)) {
+        int maxWidth = 0;
+        for (const QString& line : lines) {
+            maxWidth = qMax(maxWidth, metrics.horizontalAdvance(line));
+        }
+        const int panelW = maxWidth + 24;
+        const int panelH = lineHeight * lines.size() + 16;
+        QImage cacheImg(qMax(1, qRound(panelW * dpr)), qMax(1, qRound(panelH * dpr)),
+                        QImage::Format_ARGB32_Premultiplied);
+        cacheImg.setDevicePixelRatio(dpr);
+        cacheImg.fill(Qt::transparent);
+
+        QPainter cachePainter(&cacheImg);
+        cachePainter.setFont(font);
+        cachePainter.fillRect(QRect(0, 0, panelW, panelH), QColor(0, 0, 0, 160));
+        int y = 4 + metrics.ascent();
+        for (int i = 0; i < lines.size(); ++i) {
+            cachePainter.setPen(i == 0 ? QColor(120, 255, 160) : QColor(230, 230, 230));
+            cachePainter.drawText(12, y, lines.at(i));
+            y += lineHeight;
+        }
+        cachePainter.end();
+        m_hudCache = std::move(cacheImg);
+        m_hudCacheKey = cacheKey;
+        m_hudCacheDpr = dpr;
     }
 
     // 让开顶部工具栏（y=10..44）
-    const QRect panel(12, 52, maxWidth + 24, lineHeight * lines.size() + 16);
-    painter.fillRect(panel, QColor(0, 0, 0, 160));
-    int y = panel.top() + 4 + metrics.ascent();
-    for (int i = 0; i < lines.size(); ++i) {
-        painter.setPen(i == 0 ? QColor(120, 255, 160) : QColor(230, 230, 230));
-        painter.drawText(panel.left() + 12, y, lines.at(i));
-        y += lineHeight;
-    }
+    painter.drawImage(QPoint(12, 52), m_hudCache);
 
     painter.setPen(QColor(200, 200, 200));
     painter.drawText(QRect(width() - 430, height() - lineHeight - 16, 420, lineHeight + 8),
@@ -867,9 +1187,13 @@ void RenderGLWidget::paintToolbar(QPainter& painter)
     painter.setBrush(QColor(20, 20, 24, 210));
     painter.drawRoundedRect(layout.bar, 8, 8);
 
+    const QString scaleLabel = m_scaleMode == ScaleMode::Integer
+                                   ? QStringLiteral("整数")
+                                   : (m_scaleMode == ScaleMode::Stretch ? QStringLiteral("拉伸")
+                                                                        : QStringLiteral("等比"));
     const QString labels[kToolbarButtons] = {
         QStringLiteral("停止"),
-        m_scaleMode == ScaleMode::Integer ? QStringLiteral("整数") : QStringLiteral("等比"),
+        scaleLabel,
         m_hud ? QStringLiteral("HUD 开") : QStringLiteral("HUD 关"),
         QStringLiteral("截图"),
         m_windowed ? QStringLiteral("窗口化") : QStringLiteral("全屏"),
@@ -887,11 +1211,49 @@ void RenderGLWidget::paintToolbar(QPainter& painter)
     }
 }
 
+bool RenderGLWidget::shouldDrawCursor() const
+{
+    if (!m_cursorOverlay || !m_cursorOverlay->config().enabled || !m_pointerInside
+        || m_cursorAutoHidden) {
+        return false;
+    }
+    if (m_toolbarVisible && toolbarRect().contains(m_pointerPos)) {
+        return false;
+    }
+    return true;
+}
+
+void RenderGLWidget::updateCursorShape()
+{
+    const bool hideSystem = m_cursorOverlay && m_cursorOverlay->config().enabled && m_pointerInside
+                            && !(m_toolbarVisible && toolbarRect().contains(m_pointerPos));
+    const Qt::CursorShape want = hideSystem ? Qt::BlankCursor : Qt::ArrowCursor;
+    if (cursor().shape() != want) {
+        setCursor(want);
+    }
+}
+
+void RenderGLWidget::paintCursor(QPainter& painter)
+{
+    if (!shouldDrawCursor() || !m_cursorOverlay) {
+        return;
+    }
+    m_cursorOverlay->refreshFromX11();
+    m_cursorOverlay->paint(painter, m_pointerPos, m_src, m_dest);
+}
+
 void RenderGLWidget::mouseMoveEvent(QMouseEvent* event)
 {
     const QPoint pos = event->position().toPoint();
     m_pointerPos = pos;
     m_pointerInside = true;
+    m_cursorAutoHidden = false;
+    if (m_cursorHideTimer && m_cursorOverlay && m_cursorOverlay->config().enabled
+        && m_cursorOverlay->config().autoHide) {
+        m_cursorHideTimer->start(qRound(m_cursorOverlay->config().autoHideDelaySec * 1000.0));
+    }
+    updateCursorShape();
+
     // 触控期间（含抬手后 250ms）Qt 合成的鼠标事件不再注入，避免与 touchPhase 重复。
     if (m_touchInProgress
         || (m_touchEndNs > 0 && m_presentClock.nsecsElapsed() - m_touchEndNs < 250000000LL)) {
@@ -899,9 +1261,14 @@ void RenderGLWidget::mouseMoveEvent(QMouseEvent* event)
     }
     // 工具栏区域吃掉鼠标事件（不注入给游戏）
     if (m_toolbarVisible && toolbarRect().contains(pos)) {
-        m_forceRepaint = true;
+        m_overlayOnlyRepaint = true;
         update();
         return;
+    }
+    if (shouldDrawCursor()
+        || (m_toolbarState == ToolbarState::AutoHide && (pos.y() <= 8 || m_toolbarVisible))) {
+        m_overlayOnlyRepaint = true;
+        update();
     }
     // GAP-002：跨越「画面区域」边界时发一次事件，供宿主在窗口化模式下把键盘交还游戏。
     const bool inContent = !m_dest.isEmpty() && m_dest.contains(pos);
@@ -919,6 +1286,14 @@ void RenderGLWidget::mouseMoveEvent(QMouseEvent* event)
 void RenderGLWidget::leaveEvent(QEvent* event)
 {
     m_pointerInside = false;
+    if (m_cursorHideTimer) {
+        m_cursorHideTimer->stop();
+    }
+    updateCursorShape();
+    if (m_cursorOverlay && m_cursorOverlay->config().enabled) {
+        m_overlayOnlyRepaint = true;
+        update();
+    }
     if (m_pointerInContent) {
         m_pointerInContent = false;
         emit pointerLeftContent();
@@ -951,9 +1326,16 @@ void RenderGLWidget::mousePressEvent(QMouseEvent* event)
             case ToolbarAction::Stop:
                 emit stopRequested();
                 break;
-            case ToolbarAction::ToggleScale:
-                setScaleMode(m_scaleMode == ScaleMode::Fit ? ScaleMode::Integer : ScaleMode::Fit);
+            case ToolbarAction::ToggleScale: {
+                ScaleMode next = ScaleMode::Fit;
+                if (m_scaleMode == ScaleMode::Fit) {
+                    next = ScaleMode::Integer;
+                } else if (m_scaleMode == ScaleMode::Integer) {
+                    next = ScaleMode::Stretch;
+                }
+                setScaleMode(next);
                 break;
+            }
             case ToolbarAction::ToggleHud:
                 setHudVisible(!m_hud);
                 break;
@@ -1410,18 +1792,28 @@ void RenderGLWidget::paintGL()
     updateToolbarVisibility(now);
 
     const bool hudDue = m_hud && (now - m_lastHudNs >= 250LL * 1000 * 1000);
+    const bool minFpsDue = m_minFps > 0 && m_lastPresentNs > 0
+                           && (now - m_lastPresentNs >= 1000000000LL / qMax(1, m_minFps));
+    const bool overlayDue = m_overlayOnlyRepaint && !m_chainDirty && !m_checksPending;
+    const bool cursorActive = shouldDrawCursor();
     if (!m_forceRepaint && !m_frameDirty) {
-        // 静止：不重跑效果链，也不上屏（DEBT-002）；HUD 文本允许 4Hz 重绘。
-        if (!hudDue || m_lastTexture == 0 || m_dest.isEmpty()) {
+        // 静止：不重跑效果链，也不上屏（DEBT-002）；HUD/最小帧率/叠加光标或工具栏悬停重呈上一帧。
+        if ((!hudDue && !minFpsDue && !overlayDue) || m_lastTexture == 0 || m_dest.isEmpty()) {
+            m_overlayOnlyRepaint = false;
             ++m_idlePaints;
             reportStats(now);
             return;
         }
+        m_overlayOnlyRepaint = false;
+        updateCursorShape();
         m_gl->glClear(GL_COLOR_BUFFER_BIT);
         present(m_lastTexture);
+        m_lastPresentNs = now;
         ++m_presents;
-        ++m_hudPresents;
-        if (m_hud || m_toolbarVisible) {
+        if (hudDue) {
+            ++m_hudPresents;
+        }
+        if (m_hud || m_toolbarVisible || cursorActive) {
             QPainter painter(this);
             painter.setRenderHint(QPainter::Antialiasing, true);
             if (m_hud) {
@@ -1429,6 +1821,9 @@ void RenderGLWidget::paintGL()
             }
             if (m_toolbarVisible) {
                 paintToolbar(painter);
+            }
+            if (cursorActive) {
+                paintCursor(painter);
             }
             painter.end();
         }
@@ -1438,6 +1833,7 @@ void RenderGLWidget::paintGL()
         reportStats(now);
         return;
     }
+    m_overlayOnlyRepaint = false;
 
     if (!m_forceRepaint && now < m_nextPresentNs) {
         // 限帧（GAP-004）：绝对时间累积判定，不用“每帧 sleep(1/maxFps)”。
@@ -1449,6 +1845,45 @@ void RenderGLWidget::paintGL()
     QElapsedTimer frameClock;
     frameClock.start();
 
+    if (m_chainDirty && !m_pendingChain.isEmpty() && !m_compileNoticeShown && !m_checksPending) {
+        m_compileNoticeShown = true;
+        m_gl->glClearColor(0.071f, 0.078f, 0.102f, 1.0f);
+        m_gl->glClear(GL_COLOR_BUFFER_BIT);
+        m_gl->glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        {
+            QPainter painter(this);
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            const QString title = QStringLiteral("正在编译着色器（首次较慢，完成后自动缓存）...");
+            const QString sub = m_modeName.isEmpty()
+                                    ? m_chainName
+                                    : QStringLiteral("%1 · %2").arg(m_modeName, m_chainName);
+            QFont titleFont = painter.font();
+            titleFont.setPointSize(13);
+            titleFont.setBold(true);
+            QFont subFont = painter.font();
+            subFont.setPointSize(10);
+            const QFontMetrics tfm(titleFont);
+            const QFontMetrics sfm(subFont);
+            const int boxW = qMax(tfm.horizontalAdvance(title), sfm.horizontalAdvance(sub)) + 48;
+            const int boxH = sub.isEmpty() ? 52 : 76;
+            const QRect box((width() - boxW) / 2, (height() - boxH) / 2, boxW, boxH);
+            painter.setPen(QColor(90, 105, 135, 200));
+            painter.setBrush(QColor(22, 26, 36, 235));
+            painter.drawRoundedRect(box, 10.0, 10.0);
+            painter.setFont(titleFont);
+            painter.setPen(QColor(240, 244, 250));
+            painter.drawText(box.adjusted(16, 10, -16, sub.isEmpty() ? -10 : -34),
+                             Qt::AlignCenter, title);
+            if (!sub.isEmpty()) {
+                painter.setFont(subFont);
+                painter.setPen(QColor(175, 188, 210));
+                painter.drawText(box.adjusted(16, 38, -16, -10), Qt::AlignCenter, sub);
+            }
+        }
+        QTimer::singleShot(0, this, QOverload<>::of(&QWidget::update));
+        return;
+    }
+
     m_gl->glClear(GL_COLOR_BUFFER_BIT);
     applyPendingChain();
     uploadFrame();
@@ -1456,12 +1891,15 @@ void RenderGLWidget::paintGL()
 
     bool ranChain = false;
     if (m_pipeline && m_texture != 0 && !m_dest.isEmpty() && !m_src.isEmpty()) {
-        m_pipeline->setRendererSize(m_dest.size());
+        const qreal dpr = qMax<qreal>(1.0, devicePixelRatioF());
+        const QSize physicalDest(qMax(1, qRound(m_dest.width() * dpr)),
+                                 qMax(1, qRound(m_dest.height() * dpr)));
+        m_pipeline->setRendererSize(physicalDest);
         m_pipeline->setOutputAlignment(m_alignment);
         m_pipeline->setFullscreen(true);
         if (m_pipeline->render(m_gl, m_texture, m_src)) {
             m_outputSize = m_pipeline->outputSize();
-            m_gl->glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            m_gl->glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
             present(m_pipeline->outputTexture());
             m_lastTexture = m_pipeline->outputTexture();
             ranChain = true;
@@ -1489,13 +1927,15 @@ void RenderGLWidget::paintGL()
 
     m_forceRepaint = false;
     ++m_presents;
+    m_lastPresentNs = now;
     if (ranChain) {
         ++m_chainRuns;
     }
     m_lastHudNs = now;
     updateFps();
+    updateCursorShape();
 
-    if (m_hud || m_toolbarVisible) {
+    if (m_hud || m_toolbarVisible || cursorActive) {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
         if (m_hud) {
@@ -1503,6 +1943,9 @@ void RenderGLWidget::paintGL()
         }
         if (m_toolbarVisible) {
             paintToolbar(painter);
+        }
+        if (cursorActive) {
+            paintCursor(painter);
         }
         painter.end();
     }

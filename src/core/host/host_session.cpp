@@ -1,8 +1,11 @@
 #include "host_session.h"
 
 #include "hotkeys.h"
+#include "cursor_overlay.h"
 #include "injector.h"
+#include "monitor_helper.h"
 #include "render_view.h"
+#include "screen_inhibitor.h"
 #include "screenshot.h"
 #include "shortcuts.h"
 #include "state_guard.h"
@@ -10,6 +13,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QScreen>
 #include <QSocketNotifier>
 #include <QGuiApplication>
@@ -96,6 +100,7 @@ bool HostSession::start(const Setup& setup, QString* error)
         stop();
         return false;
     }
+    m_source->setCaptureTitleBar(setup.captureTitleBar && !setup.is3DGameMode);
     if (!m_source->setTarget(setup.target)) {
         if (error) {
             *error = QStringLiteral("捕获目标 0x%1 失败：%2")
@@ -104,6 +109,12 @@ bool HostSession::start(const Setup& setup, QString* error)
         }
         stop();
         return false;
+    }
+    if (setup.is3DGameMode) {
+        m_source->setDuplicateFrameMode(X11Source::DuplicateFrameMode::Never);
+    } else {
+        m_source->setDuplicateFrameMode(
+            X11Source::duplicateFrameModeFromName(setup.duplicateFrameDetectionMode));
     }
 
     m_hotkeys = std::make_unique<Hotkeys>();
@@ -126,36 +137,68 @@ bool HostSession::start(const Setup& setup, QString* error)
         std::fflush(stdout);
     }
 
-    // ---- GAP-002：窗口按模式创建（窗口化 = 普通带边框窗口）----
+    // ---- GAP-002：窗口按模式创建（窗口化 = 普通带边框窗口；3D 游戏模式强制全屏）----
     m_fullscreenGeometry = setup.overlayGeometry;
     m_targetTitle = setup.targetTitle.isEmpty() ? setup.title : setup.targetTitle;
     m_windowedScale = setup.windowedScale;
+    m_is3DGameMode = setup.is3DGameMode;
     m_view = new RenderView();
     m_view->gl()->setCropMargins(m_cropMargins);
-    applyDisplayMode(setup.windowed);
+    m_view->gl()->setClientOffset(m_source->clientOffset());
+    applyDisplayMode(m_is3DGameMode ? false : setup.windowed);
 
     m_keysGrabbed = m_injector->grabKeys();
     m_grabError = m_injector->takeError();
     m_injector->focusGame();
 
     m_modes = setup.modes;
-    m_activeMode = -1;
+    m_activeMode = 0;
+    for (int i = 0; i < m_modes.size(); ++i) {
+        if (m_modes.at(i).name == setup.chainName) {
+            m_activeMode = i;
+            break;
+        }
+    }
     applyChain(setup.chain, setup.chainName);
 
     RenderGLWidget* widget = m_view->gl();
 
-    // ---- GAP-005 / GAP-004 / GAP-009：CLI 与 GUI 两条路径都经 Setup 生效 ----
+    // ---- GAP-005 / GAP-004 / GAP-009 / 呈现模式 / 3D 游戏模式 / 自绘光标 ----
+    RenderGLWidget::ScaleMode scaleMode = RenderGLWidget::ScaleMode::Fit;
+    RenderGLWidget::scaleModeFromName(setup.scaleMode, &scaleMode);
+    widget->setInlineParams(setup.inlineEffectParams);
+    widget->setScaleMode(scaleMode);
     widget->setOutputAlignment(setup.alignment);
     widget->setFrameRateLimit(setup.frameRateLimitEnabled, setup.maxFrameRate);
-    widget->setToolbarState(setup.toolbarState);
-    std::printf("[host] 渲染层: 对齐=%s 限帧=%s 工具栏=%s\n",
+    widget->setMinFrameRate(setup.minFrameRate);
+    ws::CursorConfig cursorCfg;
+    cursorCfg.enabled = setup.drawCursor;
+    cursorCfg.scaling = setup.cursorScaling;
+    cursorCfg.interpolationMode = setup.cursorInterpolationMode;
+    cursorCfg.adjustSpeed = setup.adjustCursorSpeed;
+    cursorCfg.autoHide = setup.autoHideCursor;
+    cursorCfg.autoHideDelaySec = setup.autoHideCursorDelay;
+    widget->setCursorConfig(cursorCfg);
+    const ToolbarState effectiveToolbar =
+        m_is3DGameMode ? ToolbarState::Off : setup.toolbarState;
+    widget->setToolbarState(effectiveToolbar);
+    if (m_is3DGameMode) {
+        m_source->setDamageEnabled(false);
+    }
+    if (setup.keepScreenOn) {
+        m_inhibitor = std::make_unique<ws::ScreenInhibitor>();
+        m_inhibitor->acquire(QStringLiteral("Scaling %1").arg(m_targetTitle));
+    }
+    std::printf("[host] 渲染层: 模式=%s 对齐=%s 限帧=%s 工具栏=%s 3D=%s\n",
+                RenderGLWidget::scaleModeName(scaleMode).toUtf8().constData(),
                 magpiefx::outputAlignmentName(setup.alignment).toUtf8().constData(),
                 setup.frameRateLimitEnabled
                     ? QStringLiteral("%1 fps").arg(qBound(10, setup.maxFrameRate, 1000))
                           .toUtf8()
                           .constData()
                     : "off",
-                toolbarStateName(setup.toolbarState));
+                toolbarStateName(effectiveToolbar),
+                m_is3DGameMode ? "on" : "off");
 
     // ---- GAP-007：触控 ----
     m_touchEnabled = setup.touchEnabled;
@@ -238,6 +281,30 @@ bool HostSession::start(const Setup& setup, QString* error)
     // GAP-002：工具栏第五个按钮 = 全屏 <-> 窗口化
     QObject::connect(widget, &RenderGLWidget::windowedToggleRequested, this,
                      &HostSession::toggleDisplayMode);
+    QObject::connect(widget, &RenderGLWidget::pinchZoom, this, [this](double factor) {
+        if (!m_view || !m_windowed || factor <= 0.0) {
+            return;
+        }
+        const QSize src = contentSourceSize();
+        if (src.isEmpty()) {
+            return;
+        }
+        QScreen* screen = ws::screenForTarget(
+            m_injector && m_injector->gameRect().isValid() ? m_injector->gameRect()
+                                                           : m_fullscreenGeometry);
+        if (!screen) {
+            screen = QGuiApplication::primaryScreen();
+        }
+        const QRect avail = screen ? screen->availableGeometry() : QRect(0, 0, 1920, 1080);
+        const int targetW = qBound(240, int(std::lround(m_view->width() * factor)), avail.width());
+        int targetH = qMax(180, int(std::lround(double(targetW) * src.height() / src.width())));
+        int clampedW = targetW;
+        if (targetH > avail.height()) {
+            targetH = avail.height();
+            clampedW = qMax(240, int(std::lround(double(targetH) * src.width() / src.height())));
+        }
+        m_view->resize(clampedW, targetH);
+    });
     // GAP-002 焦点策略：窗口化时本窗口可以获得焦点（拖窗/点工具栏），但指针只要进到画面区域，
     // 就把键盘交还游戏（与全屏同一策略：Injector::focusGame 只在焦点不在游戏时才 XSetInputFocus）。
     // 不在每次 motion 里做，避免 BUG-002 里的跟手性退化——只在跨入画面区域那一刻做一次。
@@ -316,7 +383,12 @@ QSize HostSession::windowedContentSize() const
 {
     // 抓帧尺寸是设备像素（X 窗口坐标），而 QWidget 的几何是 Qt 逻辑像素：
     // HiDPI（devicePixelRatio=1.25 等）下必须先换算，否则窗口会比"源窗口 x 倍率"小一档。
-    QScreen* screen = QGuiApplication::primaryScreen();
+    QScreen* screen = ws::screenForTarget(
+        m_injector && m_injector->gameRect().isValid() ? m_injector->gameRect()
+                                                       : m_fullscreenGeometry);
+    if (!screen) {
+        screen = QGuiApplication::primaryScreen();
+    }
     const QRect avail = screen ? screen->availableGeometry() : QRect(0, 0, 1920, 1080);
     const double dpr = screen ? qMax(1.0, screen->devicePixelRatio()) : 1.0;
     const QSize sourceDevice = contentSourceSize();
@@ -380,6 +452,9 @@ void HostSession::applyDisplayMode(bool windowed)
     if (RenderGLWidget* widget = m_view->gl()) {
         widget->setWindowed(windowed);
         widget->setCropMargins(m_cropMargins);
+        if (m_source) {
+            widget->setClientOffset(m_source->clientOffset());
+        }
     }
 
     const QString baseTitle =
@@ -387,9 +462,13 @@ void HostSession::applyDisplayMode(bool windowed)
     if (windowed) {
         const QSize content = windowedContentSize();
         m_view->setAspectConstraint(contentSourceSize());
-        const QRect avail = QGuiApplication::primaryScreen()
-                                ? QGuiApplication::primaryScreen()->availableGeometry()
-                                : QRect(0, 0, 1920, 1080);
+        QScreen* targetScreen = ws::screenForTarget(
+            m_injector ? m_injector->gameRect() : m_fullscreenGeometry);
+        const QRect avail = targetScreen
+                                ? targetScreen->availableGeometry()
+                                : (QGuiApplication::primaryScreen()
+                                       ? QGuiApplication::primaryScreen()->availableGeometry()
+                                       : QRect(0, 0, 1920, 1080));
         const QPoint at(avail.x() + (avail.width() - content.width()) / 2,
                         avail.y() + (avail.height() - content.height()) / 2);
         m_view->setGeometry(QRect(at, content));
@@ -435,7 +514,7 @@ void HostSession::toggleDisplayMode()
 
 void HostSession::setWindowed(bool on)
 {
-    if (!m_view || on == m_windowed) {
+    if (!m_view || on == m_windowed || (on && m_is3DGameMode)) {
         return;
     }
     std::printf("[window] 请求切换: %s -> %s\n", m_windowed ? "窗口化" : "全屏",
@@ -527,7 +606,7 @@ void HostSession::setTouchEnabled(bool on)
 void HostSession::cycleToolbar()
 {
     RenderGLWidget* widget = gl();
-    if (!widget) {
+    if (!widget || m_is3DGameMode) {
         return;
     }
     ToolbarState next = ToolbarState::Always;
@@ -587,6 +666,47 @@ void HostSession::takeScreenshot()
                 result.note.isEmpty() ? "" : result.note.toUtf8().constData());
     std::fflush(stdout);
     emit screenshotSaved(result.path);
+}
+
+QStringList HostSession::takePassScreenshots(const QString& outputDir)
+{
+    QStringList saved;
+    RenderGLWidget* widget = gl();
+    if (!widget) {
+        return saved;
+    }
+    const QVector<magpiefx::PassCapture> captures = widget->takePassFrames();
+    if (captures.isEmpty()) {
+        return saved;
+    }
+    QString dir = outputDir.trimmed();
+    if (dir.isEmpty()) {
+        const QString baseDir = m_screenshotDirectory.trimmed().isEmpty()
+                                    ? ws::Screenshot::defaultDirectory()
+                                    : m_screenshotDirectory.trimmed();
+        dir = QDir(baseDir).filePath(
+            QStringLiteral("passes-%1").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))));
+    }
+    QDir().mkpath(dir);
+    for (int i = 0; i < captures.size(); ++i) {
+        const magpiefx::PassCapture& cap = captures.at(i);
+        QString fx = cap.effect;
+        fx.replace(QLatin1Char('/'), QLatin1Char('_'));
+        const QString stem = QStringLiteral("%1_%2_pass%3_%4")
+                                 .arg(i + 1, 2, 10, QLatin1Char('0'))
+                                 .arg(fx)
+                                 .arg(cap.pass)
+                                 .arg(cap.textureName);
+        const QString pngPath = QDir(dir).filePath(stem + QStringLiteral(".png"));
+        const QString ddsPath = QDir(dir).filePath(stem + QStringLiteral(".dds"));
+        if (cap.image.save(pngPath, "PNG")) {
+            saved << pngPath;
+        }
+        if (ws::Screenshot::saveDds(cap.image, ddsPath)) {
+            saved << ddsPath;
+        }
+    }
+    return saved;
 }
 
 void HostSession::writeActiveState()
@@ -664,12 +784,20 @@ void HostSession::toggleScale()
     if (!widget) {
         return;
     }
-    widget->setScaleMode(widget->scaleMode() == RenderGLWidget::ScaleMode::Fit
-                             ? RenderGLWidget::ScaleMode::Integer
-                             : RenderGLWidget::ScaleMode::Fit);
-    emit scaleModeChanged(widget->scaleMode() == RenderGLWidget::ScaleMode::Integer
-                              ? QStringLiteral("Integer")
-                              : QStringLiteral("Fit"));
+    RenderGLWidget::ScaleMode next = RenderGLWidget::ScaleMode::Fit;
+    switch (widget->scaleMode()) {
+    case RenderGLWidget::ScaleMode::Fit:
+        next = RenderGLWidget::ScaleMode::Integer;
+        break;
+    case RenderGLWidget::ScaleMode::Integer:
+        next = RenderGLWidget::ScaleMode::Stretch;
+        break;
+    case RenderGLWidget::ScaleMode::Stretch:
+        next = RenderGLWidget::ScaleMode::Fit;
+        break;
+    }
+    widget->setScaleMode(next);
+    emit scaleModeChanged(RenderGLWidget::scaleModeName(next));
 }
 
 void HostSession::checkTarget()
@@ -754,6 +882,10 @@ void HostSession::stop()
         m_source->releaseTarget();
         m_source->close();
         m_source.reset();
+    }
+    if (m_inhibitor) {
+        m_inhibitor->release();
+        m_inhibitor.reset();
     }
 
     clearActiveState();

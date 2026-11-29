@@ -93,6 +93,15 @@ void Pipeline::setOutputAlignment(OutputAlignment alignment)
     m_alignment = alignment;
 }
 
+void Pipeline::setInlineParams(bool on)
+{
+    if (m_inlineParams == on) {
+        return;
+    }
+    m_inlineParams = on;
+    m_dirty = true;
+}
+
 bool Pipeline::setChain(const QVector<EffectOption>& chain)
 {
     m_errors.clear();
@@ -290,7 +299,7 @@ bool Pipeline::build(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize)
         item->drawer = std::make_unique<EffectDrawer>();
 
         QStringList errors;
-        if (!item->drawer->initialize(gl, desc, option, size, m_rendererSize, &errors)) {
+        if (!item->drawer->initialize(gl, desc, option, size, m_rendererSize, &errors, m_inlineParams)) {
             m_errors += errors;
             return false;
         }
@@ -304,6 +313,7 @@ bool Pipeline::build(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize)
         stage.scalingType = option.scalingType;
         // 效果自带 WIDTH/HEIGHT 时配方层被忽略（GAP-001 / 规格 §7.4）。
         stage.canScale = desc.canScale;
+        stage.fp16 = item->drawer->isFp16();
         m_stages.append(stage);
 
         for (const EffectPass& pass : desc.passes) {
@@ -347,7 +357,14 @@ bool Pipeline::build(QOpenGLFunctions_4_3_Core* gl, const QSize& inputSize)
     m_outputTexture = m_items.empty() ? 0 : m_items.back()->drawer->outputTexture();
     m_outputSize = size;
     ++m_buildCount;
-    std::printf("[pipeline] build #%d 通道=%d 输入=%dx%d 输出=%dx%d\n", m_buildCount, totalPasses(),
+    int fp16Stages = 0;
+    for (const EffectStage& stage : m_stages) {
+        if (stage.fp16) {
+            ++fp16Stages;
+        }
+    }
+    std::printf("[pipeline] build #%d 通道=%d FP16=%d/%d 输入=%dx%d 输出=%dx%d\n",
+                m_buildCount, totalPasses(), fp16Stages, static_cast<int>(m_stages.size()),
                 inputSize.width(), inputSize.height(), size.width(), size.height());
     std::fflush(stdout);
     return true;
@@ -552,6 +569,72 @@ bool Pipeline::render(QOpenGLFunctions_4_3_Core* gl, unsigned int inputTexture, 
         m_lastTimings = syncTimings;
     }
     m_writeSet ^= 1;
+    gl->glUseProgram(0);
+    return true;
+}
+
+bool Pipeline::capturePassOutputs(QOpenGLFunctions_4_3_Core* gl, unsigned int inputTexture,
+                                    const QSize& inputSize, QVector<PassCapture>* out)
+{
+    if (!gl || !out) {
+        return false;
+    }
+    out->clear();
+    if (m_chainOptions.isEmpty()) {
+        return true;
+    }
+    if (!m_built || m_dirty) {
+        if (!build(gl, inputSize)) {
+            return false;
+        }
+    } else if (inputSize != m_builtInputSize || m_rendererSize != m_builtRendererSize
+               || m_fullscreen != m_builtFullscreen) {
+        if (!resizeInPlace(gl, inputSize)) {
+            m_errors.clear();
+            if (!build(gl, inputSize)) {
+                return false;
+            }
+        }
+    }
+
+    unsigned int source = inputTexture;
+    QSize sourceSize = inputSize;
+    for (auto& item : m_items) {
+        item->drawer->bindInput(gl, source, sourceSize);
+        const int passes = item->drawer->passCount();
+        for (int pass = 0; pass < passes; ++pass) {
+            if (!item->drawer->dispatchPass(gl, pass, true)) {
+                return false;
+            }
+            gl->glFinish();
+            const QVector<EffectDrawer::PassTarget> targets = item->drawer->passOutputTargets(pass);
+            for (const EffectDrawer::PassTarget& target : targets) {
+                if (target.texture == 0 || !target.size.isValid()) {
+                    continue;
+                }
+                QImage img(target.size, QImage::Format_RGBA8888);
+                gl->glBindTexture(GL_TEXTURE_2D, target.texture);
+                gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                gl->glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.bits());
+                gl->glBindTexture(GL_TEXTURE_2D, 0);
+
+                PassCapture cap;
+                cap.effect = item->option.name;
+                if (item->injected) {
+                    cap.effect = QStringLiteral("Bicubic(auto)");
+                }
+                cap.pass = pass + 1;
+                cap.textureName = target.name;
+                cap.size = target.size;
+                cap.image = img;
+                out->append(cap);
+            }
+        }
+        source = item->drawer->outputTexture();
+        sourceSize = item->drawer->outputSize();
+    }
+    m_outputTexture = source;
+    m_outputSize = sourceSize;
     gl->glUseProgram(0);
     return true;
 }

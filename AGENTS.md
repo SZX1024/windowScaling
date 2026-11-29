@@ -12,7 +12,7 @@
 - **当前主实现**：`bin/ws`（`src/ws/main.cpp` + `src/core/*` + `src/ui/*` + `src/p0/injector.*` + `src/capture.*`）。
 - **已归档旧代码**：`legacy/v03/`（v0.3 覆盖层旧实现，已移出 `CMakeLists.txt`，**不要修改也不要重新接入构建**）。
 - **参考源码**：`reference/Magpie/`（Windows 原版 v0.13.0，仅作只读对照参考，已被 `.gitignore` 忽略）。
-- **当前真实状态**：核心链路可用，但存在若干已知边界（如 `XSendEvent` 偶发双击需求、仅主屏、无效果编译磁盘缓存等），详情见：
+- **当前真实状态**：核心链路与全部 12 条 Magpie 预设、117 个内置效果、多显示器、磁盘缓存及 SPIR-V FP16 优化已可用；剩余已知边界为 `XSendEvent` 在极少数框架下的偶发双击需求以及部分硬件入口待人工实机复核，详情见：
   - 功能对照：[docs/FEATURE-MATRIX.md](docs/FEATURE-MATRIX.md)
   - 缺陷台账：[docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)
   - 模块架构：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
@@ -40,6 +40,8 @@
 1. **强制 OpenGL 4.3 Core Profile**：`src/ws/main.cpp` 在构造 `QApplication` 前设置了全局 `QSurfaceFormat(4.3, CoreProfile)`；引擎使用 GLSL 4.30 Compute Shader，无 3.3 回退。
 2. **效果格式规范**：所有内置/用户效果严格遵守 [docs/MAGPIEFX-GLSL.md](docs/MAGPIEFX-GLSL.md)（`//!MAGPIE EFFECT` + `//!VERSION 1`）。修改或移植效果请使用 `tools/hlsl2glsl.py` 与 `bin/effects-probe` 验证，不要把效果逻辑硬编码回 C++。
 3. **计时行为**：真实 GPU 使用双缓冲异步 `GL_TIME_ELAPSED`；软件渲染器（`llvmpipe`/`softpipe`/`swrast`）下自动降级为逐 pass `glFinish` 同步测量（可用 `WSCALING_SYNC_TIMING=0/1` 覆盖）。
+4. **OpenGL SPIR-V FP16 路径**：具备 `GL_ARB_gl_spirv` 与 `glslangValidator` 时，带 `//!CAPABILITY FP16` 的效果编译为 `GL_EXT_shader_explicit_arithmetic_types_float16` SPIR-V 字节码并缓存为 `.spv`（可用 `WSCALING_DISABLE_FP16=1` 关闭，失败自动回退 FP32 GLSL 4.30）。**不变量**：Mesa 26.2.7 对 `GL_ARB_gl_spirv` 链接出的程序调用 `glGetProgramiv(..., GL_PROGRAM_BINARY_LENGTH)` 会发生空指针段错误，因此 SPIR-V 程序**严禁**走 `glProgramBinary`（`.bin`），必须走 `.spv` 字节码缓存。
+5. **Mesa Iris / DG2 寄存器零溢出不变量**：`tools/hlsl2glsl.py` 在转换阶段执行 2-tap 活跃区间拆分与 uniform 基本块围栏（禁止回退给大核 `Anime4K` 注入 `//!CAPABILITY FP16`），以维持 `SIMD16` 与 `0:0 spills`。修改转换器后需跑 `python3 tools/hlsl2glsl.py --verify`。
 
 ---
 
@@ -49,16 +51,16 @@
 |---|---|
 | `src/ws/main.cpp` | `bin/ws` 主入口（参数解析、GL Format、信号与残留清理、GUI/CLI 分发） |
 | `src/core/capture/` | `X11Source`：基于 `XComposite` + `MIT-SHM` + `XDamage` 门控与裁剪抓帧 |
-| `src/core/magpiefx/` | `EffectDesc`、`expr`、`parser`、`compiler`、`EffectDrawer`、`Pipeline`（静态库 `magpiefx`） |
-| `src/core/host/` | `HostSession`、`RenderView`/`RenderGLWidget`、`ws::Shortcuts`、`ws::Screenshot`、`state_guard`、`host_app` |
+| `src/core/magpiefx/` | `EffectDesc`、`expr`、`parser`、`compiler`、`ShaderCache`、`EffectDrawer`、`Pipeline`（静态库 `magpiefx`） |
+| `src/core/host/` | `HostSession`、`RenderView`/`RenderGLWidget`、`CursorOverlay`、`MonitorHelper`、`ScreenInhibitor`、`ws::Shortcuts`、`ws::Screenshot`、`Logger`、`SingleInstance`、`DBusService`、`state_guard`、`host_app` |
 | `src/core/settings/` | `AppSettings`（`config.json` 读写/12 条内置预设/迁移）与 `profile_matcher`（`WM_CLASS` + `/proc/<pid>/exe`） |
 | `src/ui/` | Qt6 5 页主窗口（主页/缩放模式/配置档/设置/关于）、系统托盘、`ScalingController`、`ui_smoke` |
 | `src/p0/` | `Injector`（`ws` 复用的 X11 事件/焦点/层级控制器）与 `p0-scaling` 原型 |
 | `src/capture.{h,cpp}` | `X11CaptureEngine` 底层窗口列表与 SHM 抓取 |
-| `src/tools/effects_probe.cpp` | `bin/effects-probe` 离线效果探测、编译检查与跑链工具 |
-| `effects/` | 34 个内置 `.glsl` 效果（`Anime4K/`、`CuNNy2/`、`FSR/`、`CAS/` 及根下基础效果） |
-| `tests/test_magpiefx.cpp` | `test_magpiefx` 单元/集成测试 |
-| `tools/` | `hlsl2glsl.py`（HLSL->GLSL 转换器）及 `spike_*.cpp` 探测工具 |
+| `src/tools/effects_probe.cpp` | `bin/effects-probe` 离线效果探测、编译检查（含 `--check-all` / `--jobs`）与跑链工具 |
+| `effects/` | 117 个内置 `.glsl` 效果与 17 个 `.dds` 查表贴图（含 112 个自原版 Magpie 移植的效果及原版基础效果） |
+| `tests/` | `test_magpiefx.cpp`（效果解析/缓存/MRT/SPIR-V FP16 等）与 `test_features.cpp`（离线特性集成测试） |
+| `tools/` | `hlsl2glsl.py`（HLSL->GLSL 转换与回归校验工具）及 `spike_*.cpp` 探测工具 |
 | `docs/` | 架构、规格、功能矩阵、缺陷台账与实测记录 |
 | `legacy/v03/` | v0.3 废弃代码归档（不参与编译） |
 
@@ -75,12 +77,13 @@ cmake --build build -j8
 ctest --test-dir build --output-on-failure
 
 # 无显示环境（仅离线测试）
-ctest --test-dir build --output-on-failure -R "magpiefx|fatal_handler"
+QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure -R "magpiefx|features|fatal_handler"
 
 # 效果库检查与基准
 ./bin/effects-probe --list
 ./bin/effects-probe --check CAS/CAS
 ./bin/effects-probe --run "CuNNy2/CuNNy-4x12-NVL,CAS/CAS" --size 1920x1080 --out /tmp/out.png
+./bin/effects-probe --run "Anime4K/Anime4K_Restore_VL,CAS/CAS" --input-size 1920x1080 --size 3840x2160 --out /tmp/out4k.png
 
 # 独立自检 / UI 冒烟
 ./bin/ws --dump-config

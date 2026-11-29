@@ -2,6 +2,7 @@
 
 #include <QImage>
 #include <QMargins>
+#include <QPoint>
 #include <QRect>
 #include <QSize>
 #include <QString>
@@ -19,13 +20,19 @@ void ensureXAuthority();
 //! 行为等价于 P0（每 fallbackIntervalMs 抓一帧）。
 class X11Source {
 public:
+    enum class DuplicateFrameMode { Dynamic, AlwaysCheck, Never };
+
+    static QString duplicateFrameModeName(DuplicateFrameMode mode);
+    static DuplicateFrameMode duplicateFrameModeFromName(const QString& name);
+
     struct Stats {
-        quint64 polls = 0;        //!< pollFrame 调用次数
-        quint64 captures = 0;     //!< 实际 XShmGetImage 成功次数
-        quint64 damageEvents = 0; //!< 收到的 DamageNotify 数
-        int rebuilds = 0;         //!< pixmap/SHM 重建次数（首次 + 尺寸变化）
-        bool damage = false;      //!< 是否处于 damage 门控模式
-        QString mode;             //!< "damage" / "timer"
+        quint64 polls = 0;             //!< pollFrame 调用次数
+        quint64 captures = 0;          //!< 实际 XShmGetImage 成功次数
+        quint64 damageEvents = 0;      //!< 收到的 DamageNotify 数
+        quint64 duplicatesSkipped = 0; //!< AlwaysCheck 模式下跳过的重复帧次数
+        int rebuilds = 0;              //!< pixmap/SHM 重建次数（首次 + 尺寸变化）
+        bool damage = false;           //!< 是否处于 damage 门控模式
+        QString mode;                  //!< "damage" / "timer"
     };
 
     X11Source();
@@ -48,6 +55,13 @@ public:
 
     void setDamageEnabled(bool on);
     void setFallbackIntervalMs(int ms);
+    void setDuplicateFrameMode(DuplicateFrameMode mode);
+    DuplicateFrameMode duplicateFrameMode() const;
+    //! 是否尝试捕获带 WM 标题栏的外框窗口（必须在 setTarget 前设置；CSD/XWayland 无父框时退回目标窗）。
+    void setCaptureTitleBar(bool on);
+    bool captureTitleBar() const;
+    //! 当捕获外框窗口时，源客户区左上角相对捕获帧左上角的偏移；未偏移时为 (0,0)。
+    QPoint clientOffset() const;
 
     //! GAP-003：源窗口子矩形抓取（左/上/右/下，单位像素，窗口客户区坐标）。
     //! 裁剪后帧尺寸 = 窗口尺寸 - 四边；四边之和超过窗口时自动夹到至少 1px。

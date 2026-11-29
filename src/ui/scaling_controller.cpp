@@ -4,6 +4,7 @@
 #include "core/host/display_options.h"
 #include "core/host/host_app.h"
 #include "core/host/host_session.h"
+#include "core/host/monitor_helper.h"
 #include "core/host/render_view.h"
 #include "core/settings/profile_matcher.h"
 #include "capture.h"
@@ -31,7 +32,7 @@ ScalingController::~ScalingController()
 }
 
 bool ScalingController::start(const ws::settings::AppSettings& settings, unsigned long windowId,
-                              QString* error)
+                              QString* error, const QString& modeOverride, int windowedOverride)
 {
     if (m_session) {
         return true;
@@ -46,7 +47,7 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     }
     unsigned long target = windowId;
     if (target == 0) {
-        target = ws::pickTargetWindow(probe);
+        target = ws::pickTargetWindow(probe, settings.allowScaleMaximized);
     }
     if (target == 0 || !probe.setTargetWindow(target)) {
         probe.close();
@@ -63,8 +64,10 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     const ws::settings::WindowIdentity identity = ws::settings::queryWindowIdentity(target);
     const ws::settings::Profile& profile =
         ws::settings::profileFor(settings, identity.winClass, identity.processName);
+    const QString requestedMode =
+        !modeOverride.trimmed().isEmpty() ? modeOverride.trimmed() : profile.scalingMode;
     const ws::settings::ScalingMode* mode =
-        ws::settings::scalingModeFor(settings, profile.scalingMode);
+        ws::settings::scalingModeFor(settings, requestedMode);
 
     // GAP-001：把界面里的 scalingType/scale 一并带进宿主链（否则只存不用）。
     const auto toChainEntry = [](const ws::settings::EffectEntry& entry) {
@@ -118,7 +121,7 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     HostSession::Setup setup;
     setup.target = target;
     setup.targetRect = targetRect;
-    setup.overlayGeometry = QGuiApplication::primaryScreen()->geometry();
+    setup.overlayGeometry = ws::resolveOverlayGeometryForTarget(targetRect, profile.multiMonitorMode);
     setup.title = title.isEmpty() ? QStringLiteral("windowScaling") : title;
     setup.chain = chain;
     setup.chainName = modeName;
@@ -135,10 +138,27 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     setup.maxFrameRate = profile.maxFrameRate;
     setup.toolbarState = ToolbarState::AutoHide;
     // GAP-002/003：配置档 autoScale=windowed -> 直接窗口化启动；裁剪边距进捕获层。
-    setup.windowed = profile.autoScale == QLatin1String("windowed");
+    if (windowedOverride >= 0) {
+        setup.windowed = windowedOverride > 0;
+    } else {
+        setup.windowed = profile.autoScale == QLatin1String("windowed");
+    }
     setup.windowedScale = ws::windowedScaleFromProfile(profile);
     setup.targetTitle = title;
     setup.cropMargins = ws::cropMarginsFromProfile(profile);
+    setup.scaleMode = profile.scaleMode;
+    setup.is3DGameMode = profile.is3DGameMode;
+    setup.keepScreenOn = settings.keepScreenOn;
+    setup.minFrameRate = settings.minFrameRate;
+    setup.inlineEffectParams = settings.inlineEffectParams;
+    setup.captureTitleBar = profile.captureTitleBar;
+    setup.duplicateFrameDetectionMode = profile.duplicateFrameDetectionMode;
+    setup.drawCursor = profile.drawCursor;
+    setup.cursorScaling = profile.cursorScaling;
+    setup.cursorInterpolationMode = profile.cursorInterpolationMode;
+    setup.adjustCursorSpeed = profile.adjustCursorSpeed;
+    setup.autoHideCursor = profile.autoHideCursor;
+    setup.autoHideCursorDelay = profile.autoHideCursorDelay;
 
     auto session = std::make_unique<HostSession>();
     session->setQuitOnEscape(false);
@@ -157,6 +177,7 @@ bool ScalingController::start(const ws::settings::AppSettings& settings, unsigne
     }
     m_session = std::move(session);
     m_target = target;
+    m_modeName = modeName;
     m_renderer = m_session->gl() ? m_session->gl()->rendererName() : QString();
     ws::setEmergencySource(m_session->source());
 
@@ -220,6 +241,7 @@ void ScalingController::stop()
     m_session->stop();
     m_session.reset();
     m_target = 0;
+    m_modeName.clear();
     emit stopped();
 }
 
@@ -246,6 +268,25 @@ void ScalingController::takeScreenshot()
     if (m_session) {
         m_session->takeScreenshot();
     }
+}
+
+QStringList ScalingController::takePassScreenshots(const QString& outputDir)
+{
+    return m_session ? m_session->takePassScreenshots(outputDir) : QStringList();
+}
+
+bool ScalingController::toggleWindowed()
+{
+    if (!m_session) {
+        return false;
+    }
+    m_session->toggleDisplayMode();
+    return true;
+}
+
+bool ScalingController::isWindowed() const
+{
+    return m_session && m_session->windowed();
 }
 
 void ScalingController::tick()

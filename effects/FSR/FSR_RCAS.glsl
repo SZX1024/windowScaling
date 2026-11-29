@@ -29,15 +29,37 @@ SamplerState sam;
 // 采样器 sam 在原 HLSL 里只配合 .Load（无滤波语义）；本方言要求绑定纹理，故挂到 INPUT
 
 // ---- HLSL 兼容层（tools/hlsl2glsl.py 注入，对应 docs/MAGPIEFX-GLSL.md §7）----
+#ifndef MF
 #define MF float
+#endif
+#ifndef MP_MAT2x2
+#define MP_MAT2x2 mat2x2
+#define MP_MAT3x2 mat3x2
+#define MP_MAT4x2 mat4x2
+#define MP_MAT2x3 mat2x3
+#define MP_MAT3x3 mat3x3
+#define MP_MAT4x3 mat4x3
+#define MP_MAT2x4 mat2x4
+#define MP_MAT3x4 mat3x4
+#define MP_MAT4x4 mat4x4
+#endif
 
 // 纹理写入：越界写丢弃（等价 D3D 对 RWTexture2D 越界写的处理）
-void mpStore(image2D dst, ivec2 p, vec4 v)
+void mpStore(writeonly image2D dst, ivec2 p, vec4 v)
 {
     if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, ivec2(imageSize(dst))))) {
         imageStore(dst, p, v);
     }
 }
+void mpStore(writeonly image2D dst, ivec2 p, vec3 v) { mpStore(dst, p, vec4(v, 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, vec2 v) { mpStore(dst, p, vec4(v, 0.0, 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, float v) { mpStore(dst, p, vec4(v, 0.0, 0.0, 0.0)); }
+#ifdef MP_FP16
+void mpStore(writeonly image2D dst, ivec2 p, MF4 v) { mpStore(dst, p, vec4(v)); }
+void mpStore(writeonly image2D dst, ivec2 p, MF3 v) { mpStore(dst, p, vec4(vec3(v), 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, MF2 v) { mpStore(dst, p, vec4(vec2(v), 0.0, 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, MF v)  { mpStore(dst, p, vec4(float(v), 0.0, 0.0, 0.0)); }
+#endif
 
 //!PASS 1
 //!IN INPUT

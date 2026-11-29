@@ -38,9 +38,10 @@
 |---|---|---|---|
 | `magpiefx` | 静态库 | `src/core/magpiefx/*.{h,cpp}` | MagpieFX-GLSL 解析、编译与多 pass 管线 |
 | `ws` | `bin/ws` | `src/ws/main.cpp`、`src/core/{capture,host,settings}/*`、`src/ui/*`、`src/p0/injector.*`、`src/capture.*` | 主程序（GUI + CLI 放大宿主） |
-| `effects_probe` | `bin/effects-probe` | `src/tools/effects_probe.cpp` | Headless 效果检查、跑链与计时工具 |
+| `effects_probe` | `bin/effects-probe` | `src/tools/effects_probe.cpp` | Headless 效果检查（含 `--check-all`/`--jobs`）、跑链与 pass PNG/DDS 导出工具 |
 | `p0_scaling` | `bin/p0-scaling` | `src/p0/*`、`src/capture.*` | 早期最小验证原型 |
-| `test_magpiefx` | 测试可执行文件 | `tests/test_magpiefx.cpp` | MagpieFX-GLSL 引擎单元/集成测试 |
+| `test_magpiefx` | 测试可执行文件 | `tests/test_magpiefx.cpp` | MagpieFX-GLSL 引擎单元/集成测试（117 效果解析、ShaderCache、内联参数、PS MRT、DDS、pass 采集） |
+| `test_features` | 测试可执行文件 | `tests/test_features.cpp` | 离线特性测试（导出导入、便携/自启、Logger 轮转、SingleInstance IPC、D-Bus、CursorOverlay、多屏、4 语言） |
 
 > 注意：`legacy/v03/` 已完全移出 `CMakeLists.txt`，仅作历史归档保留。
 
@@ -50,47 +51,40 @@
 
 ### 2.1 启动入口与调度（`src/ws/main.cpp`、`src/core/host/host_app.*`）
 - **GL 上下文要求**：`src/ws/main.cpp` 在构造 `QApplication` 之前全局设置 `QSurfaceFormat` 为 **OpenGL 4.3 Core Profile**（`swapInterval=1`）。
-- **环境修复**：调用 `ensureXAuthority()` 在 KWin/Wayland 会话下自动补全 `/run/user/<uid>/xauth_*`。
+- **环境修复**：调用 `ensureXAuthority()` 自动补全 `XAUTHORITY`，并在 `QT_QPA_PLATFORM` 未显式指定且 `DISPLAY` 非空时默认设为 `xcb`，确保 Qt `winId()` 为真实 X11 窗口 ID。
 - **崩溃状态恢复**：`ws::installSignalHandlers()` 安装信号处理器；`ws::cleanStaleActiveScaleState()` 在启动早期清理异常退出遗留的 `_NET_WM_STATE_BELOW`。
 - **模式分发**：
-  - 无参数 / `--tray`：启动 `ws::ui::MainWindow`（读取 `src/core/settings` 管理的 `config.json`）。
-  - `--scale` / `--windowed` / `--window` / `--chain` 等 CLI 选项：走 `ws::runScaling()`。
+  - 无参数 / `--tray`：经 `ws::SingleInstance` 去重（支持 `--allow-multiple`）后启动 `ws::ui::MainWindow` 与 `ws::DBusService`。
+  - `--ipc <CMD>`：向运行中 GUI 实例发送本地 socket 控制命令；`--portable` 开启便携模式。
+  - `--scale` / `--windowed` / `--window` / `--chain` / `--scale-mode` / `--multi-monitor` / `--3d-game` 等 CLI 选项：走 `ws::runScaling()`。
   - 诊断与测试入口：`--list`、`--dump-config`、`--ui-smoke`、`--selftest`、`--p1-selftest`、`--shortcut-selftest`、`--touch-selftest`、`--screenshot-selftest`、`--crash-selftest`。
 
 ### 2.2 捕获层（`src/capture.*`、`src/core/capture/x11_source.*`）
 - **`X11CaptureEngine`**（`src/capture.h`）：底层 X11 枚举、窗口属性（标题 / `WM_CLASS` / 几何 / 活动窗口）与 `XCompositeNameWindowPixmap` + `XShmGetImage` 封装。
 - **`X11Source`**（`src/core/capture/x11_source.h`）：
-  - 在 `X11CaptureEngine` 之上引入 `XDamage` 脏区事件门控（有 DAMAGE 扩展且开启时，仅在目标窗实际产生 damage 时抓取新帧；否则自动退回定时抓取）。
+  - 在 `X11CaptureEngine` 之上引入 `XDamage` 脏区事件门控与 `DuplicateFrameMode`（`Dynamic` / `AlwaysCheck` / `Never`）重复帧内容检测；支持 `setCaptureTitleBar()` 连同 WM 边框捕获并提供 `clientOffset()`。
   - **裁剪实现（GAP-003）**：`setCropMargins()` 仍在底层按整窗尺寸抓 SHM（避免 X11 sub-rect `BadMatch`），随后拷贝目标子矩形到输出 `QImage`，同时将裁剪边距传给 `RenderGLWidget` 用于坐标反向映射。
 
 ### 2.3 MagpieFX-GLSL 效果引擎（`src/core/magpiefx/`）
 完整实现参见 [MAGPIEFX-GLSL.md](MAGPIEFX-GLSL.md)：
-- **`effect_desc.h`**：描述结构 `EffectDesc`、`EffectParameter`、`EffectTexture`、`EffectSampler`、`EffectPass`、`EffectOption`、`ScalingType`。
-- **`expr.{h,cpp}`**：纹理尺寸表达式求值器（支持 `+ - * / ( )` 与 `INPUT_WIDTH` / `INPUT_HEIGHT` / `OUTPUT_*`）。
-- **`parser.{h,cpp}`**：
-  - `parseHeaderOnly()`：只解析到首个 `//!PASS` 之前，供 UI 列表秒开。
-  - `parseEffectText()`：完整校验头、参数区间、纹理格式/读写规则、通道连续性。
-  - `scanDefaultDirectories()`：依次扫描内置 `effects/` 与用户 `~/.local/share/windowScaling/effects/`（后者覆盖同名内置效果）。
-- **`compiler.{h,cpp}`**：将通道体包装为 GLSL 4.30 Compute Shader，注入 `MF1..MF4`、`float2..uint4`、`GetInputSize()`、`GetOutputSize()`、`Rmp8x8()` 等兼容宏/函数，并维护生成源码行号到原始 `.glsl` 行号的错误映射。
-- **`effect_drawer.{h,cpp}`**：管理单个效果的 `OUTPUT`/中间纹理、`Sampler`、uniform 与多 pass `glDispatchCompute`；支持 `resize()` 就地重建纹理并复用已编译 program（`DEBT-005`）。
-- **`pipeline.{h,cpp}`**：串联整条效果链、逐级计算输出尺寸、链末尺寸不匹配时自动追加内置 `Bicubic(B=0, C=0.5)`，并使用双缓冲异步 `GL_TIME_ELAPSED`（软渲染器自动切换逐通道 `glFinish` 同步计时）统计各 pass GPU 耗时。
+- **`effect_desc.h` / `expr.{h,cpp}` / `parser.{h,cpp}`**：完整解析与校验（含 `//!CAPABILITY FP16`、PS 多 `//!OUT` MRT、`//!SOURCE ...dds` 贴图加载，内置 `effects/` 117 个效果（其中 112 个经 `tools/hlsl2glsl.py` 移植自原版 Magpie，附带 17 个 `.dds` 查表贴图）+ 用户覆盖目录 `~/.local/share/windowScaling/effects/`）。
+- **`compiler.{h,cpp}` / `shader_cache.{h,cpp}`**：默认包装为 GLSL 4.30 Compute Shader，对带 `//!CAPABILITY FP16` 的效果优先经 `glslangValidator -G --target-env opengl` 编译为 GLSL 450 + `GL_EXT_shader_explicit_arithmetic_types_float16` 的 OpenGL SPIR-V（`glShaderBinary` / `glSpecializeShader`，显式 uniform location 与 sampler binding；可通过 `WSCALING_DISABLE_FP16=1` 关闭，失败自动回退到 FP32 GLSL 4.30），支持并行编译、参数常量折叠以及磁盘缓存（FP32 `glProgramBinary` `.bin` + SPIR-V 字节码 `.spv`）。
+- **`effect_drawer.{h,cpp}` / `pipeline.{h,cpp}`**：管理纹理（含 `.dds` 贴图加载）、采样器、多 pass `glDispatchCompute`、就地 `resize()`（`DEBT-005`）、SPIR-V 显式 location 绑定与 `EffectStage::fp16` 状态记录、`capturePassOutputs()` 与双缓冲 `GL_TIME_ELAPSED` 计时。
 
 ### 2.4 宿主会话、呈现与系统服务（`src/core/host/`）
-- **`HostSession`**（`host_session.{h,cpp}`）：编排 `X11Source`、`Injector`、`RenderView`、`ws::Shortcuts` 及目标窗存活看门狗（250ms 轮询 `isTargetAlive()`）。
+- **`HostSession`**（`host_session.{h,cpp}`）：编排 `X11Source`、`Injector`、`RenderView`、`ws::Shortcuts`、`ws::ScreenInhibitor`（D-Bus 防息屏）及目标窗存活看门狗。
 - **`RenderView` & `RenderGLWidget`**（`render_view.{h,cpp}`）：
-  - 全屏模式使用 `Qt::Window | Qt::BypassWindowManagerHint | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus`；窗口化模式切为 WM 管理的常规置顶窗口并写入 X11 `WM_NORMAL_HINTS` `PAspect` 约束以锁定源画面宽高比。
-  - 实现 9 宫格输出对齐（`OutputAlignment`）、`Fit` / `Integer` 呈现切换、基于绝对时间累积的限帧（`10–1000 FPS`）、顶部三态悬浮工具栏（`Off` / `Always` / `AutoHide`）与 HUD 性能看板。
-  - 静态画面优化（`DEBT-002`）：无新帧且无工具栏/HUD 重绘需求时跳过整条效果链，只保留必要重绘。
-- **`ws::Shortcuts`**（`shortcuts.{h,cpp}`）：独立 `Display*` 连接上的根窗口 `XGrabKey` 监听，自动展开 `NumLock/CapsLock` 修饰变体、检测 `BadAccess` 冲突并通过 `QSocketNotifier` 消费 `XNextEvent`。（`hotkeys.{h,cpp}` 为早期 F2/F3 过渡封装，标注待退场。）
-- **`ws::Screenshot`**（`screenshot.{h,cpp}`）：从最终渲染纹理 `glGetTexImage` 读帧保存 PNG，完整复刻 Magpie 文件名模板语法、非法字符替换为 `_`、重名自动递增及回落目录逻辑。
-- **`state_guard.{h,cpp}`**：维护 `$XDG_RUNTIME_DIR/windowScaling/active-scale.json` 与崩溃日志路径；配合 `host_app.cpp` 中纯异步信号安全的 `handleFatalSignal()`（仅 `write` + `_exit`），避免崩溃处理器里调用 Xlib 引发二次崩溃。
-- **`config.{h,cpp}` & `display_options.h`**：CLI 配置模型转换与 Profile -> `HostSession::Setup` 共享换算。
+  - 支持 `Fit` / `Integer` / `Stretch` 呈现模式、9 宫格输出对齐、`monitor_helper.{h,cpp}` 多显示器范围策略、`is3DGameMode` 指针限制、`minFrameRate` 低频 GPU 保活、双缓冲 PBO 异步纹理上传（`GL_PIXEL_UNPACK_BUFFER`）、顶部三态工具栏、HUD 离屏 `QImage` 缓存与 `ws::CursorOverlay` 自绘高清光标（`libXfixes` + 回退箭头）。
+  - 计算链路输出到屏幕呈现使用精确 `GL_TEXTURE_FETCH_BARRIER_BIT` 内存屏障，结合静态画面优化（`DEBT-002`）跳过无新帧时的整条效果链，仅支持鼠标移动时纯叠加层快路径。
+- **`ws::Shortcuts`**（`shortcuts.{h,cpp}`）：独立 `Display*` 连接上的根窗口 `XGrabKey` 监听与冲突检测。
+- **`ws::Screenshot`**（`screenshot.{h,cpp}`）：PNG 截图（Magpie 语义模板/去重/回落）及 `saveDds()` 中间 pass 导出。
+- **`ws::Logger` / `ws::SingleInstance` / `ws::DBusService`**：线程安全轮转日志（`ws.log`）、本地 IPC 单实例与 `org.windowscaling.Service` (`/org/windowscaling/Control`) D-Bus 接口。
+- **`state_guard.{h,cpp}` & `config.{h,cpp}` / `display_options.h`**：残留状态恢复守卫（`handleFatalSignal()` 异步信号安全）与 CLI/Profile 换算。
 
 ### 2.5 输入与焦点控制（`src/p0/injector.{h,cpp}`）
 `Injector` 同时服务于 `ws` 与 `p0-scaling`：
-- **协议直投**：将 `RenderGLWidget` 换算后的源窗口客户区坐标（含裁剪偏移）以 `XSendEvent(..., propagate=False, ...)` 注入目标窗口，并在顶层窗口不接收对应 mask 时自动向深层子窗口重试。
-- **状态位与时间戳修正**：发送按下前补齐的 `MotionNotify` 及 `ButtonPress` 时剥离当前按住按钮位（修复部分框架误判为拖动而需要双击的问题），并使用从 `PropertyNotify` 取得的服务器时间基准替代 `CurrentTime(0)`。
-- **单点触控**：`WA_AcceptTouchEvents` 捕获首根触点并映射到 `Button1` 语义（开关关闭时补发 `ButtonRelease` 防止卡键）。
+- **协议直投与子窗口缓存**：以 `XSendEvent(..., propagate=False, ...)` 向目标/子窗口直投，缓存最近命中的深度子窗口以跳过逐帧 `XQueryTree`，并在按下前剥离按钮掩码且替换服务器时间戳。
+- **单点与多点触控**：`WA_AcceptTouchEvents` 处理单指点击/拖拽及双指右键、双指纵向滚轮与双指捏合窗口缩放手势。
 - **层级与焦点守护**：通过 `_NET_WM_STATE_BELOW`、`XRestackWindows` 和按需 `XSetInputFocus` 让游戏窗口保持焦点不挂起，同时绝不覆盖放大窗口。
 
 ### 2.6 配置持久化与匹配（`src/core/settings/`）

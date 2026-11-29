@@ -45,81 +45,64 @@ SamplerState sam_3;
 // 手工修订：见 tools/hlsl2glsl.py 的 FIXUPS 表（本文件 0 处）。
 
 // ---- HLSL 兼容层（tools/hlsl2glsl.py 注入，对应 docs/MAGPIEFX-GLSL.md §7）----
+#ifndef MF
 #define MF float
+#endif
+#ifndef MP_MAT2x2
+#define MP_MAT2x2 mat2x2
+#define MP_MAT3x2 mat3x2
+#define MP_MAT4x2 mat4x2
+#define MP_MAT2x3 mat2x3
+#define MP_MAT3x3 mat3x3
+#define MP_MAT4x3 mat4x3
+#define MP_MAT2x4 mat2x4
+#define MP_MAT3x4 mat3x4
+#define MP_MAT4x4 mat4x4
+#endif
 
 // 纹理写入：越界写丢弃（等价 D3D 对 RWTexture2D 越界写的处理）
-void mpStore(image2D dst, ivec2 p, vec4 v)
+void mpStore(writeonly image2D dst, ivec2 p, vec4 v)
 {
     if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, ivec2(imageSize(dst))))) {
         imageStore(dst, p, v);
     }
 }
+void mpStore(writeonly image2D dst, ivec2 p, vec3 v) { mpStore(dst, p, vec4(v, 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, vec2 v) { mpStore(dst, p, vec4(v, 0.0, 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, float v) { mpStore(dst, p, vec4(v, 0.0, 0.0, 0.0)); }
+#ifdef MP_FP16
+void mpStore(writeonly image2D dst, ivec2 p, MF4 v) { mpStore(dst, p, vec4(v)); }
+void mpStore(writeonly image2D dst, ivec2 p, MF3 v) { mpStore(dst, p, vec4(vec3(v), 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, MF2 v) { mpStore(dst, p, vec4(vec2(v), 0.0, 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, MF v)  { mpStore(dst, p, vec4(float(v), 0.0, 0.0, 0.0)); }
+#endif
 
-// HLSL Gather4 模拟。D3D 的 2x2 footprint 与双线性一致（纹素 floor(uv*size-0.5) 起），
-// 返回分量顺序为 (x, y, z, w) = (左下, 右下, 右上, 左上)：
-//   w z        左上 w = base           右上 z = base + (1, 0)
-//   x y        左下 x = base + (0, 1)  右下 y = base + (1, 1)
-struct MpGather4 {
-    vec4 x, y, z, w;
-};
+// HLSL Gather4 映射为 OpenGL 4.0+ 硬件 textureGather()（组件顺序 (x,y,z,w) 与 D3D 一致：左下/右下/右上/左上）。
+vec4 mpGatherRed(sampler2D t, vec2 uv)   { return textureGather(t, uv, 0); }
+vec4 mpGatherGreen(sampler2D t, vec2 uv) { return textureGather(t, uv, 1); }
+vec4 mpGatherBlue(sampler2D t, vec2 uv)  { return textureGather(t, uv, 2); }
+vec4 mpGatherAlpha(sampler2D t, vec2 uv) { return textureGather(t, uv, 3); }
 
-MpGather4 mpGather(sampler2D t, vec2 uv)
-{
-    ivec2 size = textureSize(t, 0);
-    ivec2 base = ivec2(floor(uv * vec2(size) - 0.5));
-    ivec2 hi = size - 1;
-    MpGather4 g;
-    g.w = texelFetch(t, clamp(base, ivec2(0), hi), 0);
-    g.z = texelFetch(t, clamp(base + ivec2(1, 0), ivec2(0), hi), 0);
-    g.x = texelFetch(t, clamp(base + ivec2(0, 1), ivec2(0), hi), 0);
-    g.y = texelFetch(t, clamp(base + ivec2(1, 1), ivec2(0), hi), 0);
-    return g;
-}
-
-vec4 mpGatherRed(sampler2D t, vec2 uv)
-{
-    MpGather4 g = mpGather(t, uv);
-    return vec4(g.x.r, g.y.r, g.z.r, g.w.r);
-}
-
-vec4 mpGatherGreen(sampler2D t, vec2 uv)
-{
-    MpGather4 g = mpGather(t, uv);
-    return vec4(g.x.g, g.y.g, g.z.g, g.w.g);
-}
-
-vec4 mpGatherBlue(sampler2D t, vec2 uv)
-{
-    MpGather4 g = mpGather(t, uv);
-    return vec4(g.x.b, g.y.b, g.z.b, g.w.b);
-}
-
-vec4 mpGatherAlpha(sampler2D t, vec2 uv)
-{
-    MpGather4 g = mpGather(t, uv);
-    return vec4(g.x.a, g.y.a, g.z.a, g.w.a);
-}
-
-// MulAdd(x, M, a) = x * M + a（矩阵类型按 MFRxC -> matCxR 映射）
-vec2 MulAdd(vec2 x, mat2x2 y, vec2 a) { return x * y + a; }
-vec3 MulAdd(vec2 x, mat3x2 y, vec3 a) { return x * y + a; }
-vec4 MulAdd(vec2 x, mat4x2 y, vec4 a) { return x * y + a; }
-vec2 MulAdd(vec3 x, mat2x3 y, vec2 a) { return x * y + a; }
-vec3 MulAdd(vec3 x, mat3x3 y, vec3 a) { return x * y + a; }
-vec4 MulAdd(vec3 x, mat4x3 y, vec4 a) { return x * y + a; }
-vec2 MulAdd(vec4 x, mat2x4 y, vec2 a) { return x * y + a; }
-vec3 MulAdd(vec4 x, mat3x4 y, vec3 a) { return x * y + a; }
-vec4 MulAdd(vec4 x, mat4x4 y, vec4 a) { return x * y + a; }
+// MulAdd(x, M, a) = x * M + a（矩阵类型按 MFRxC -> matCxR / f16matCxR 映射）
+MF2 MulAdd(MF2 x, MP_MAT2x2 y, MF2 a) { return x * y + a; }
+MF3 MulAdd(MF2 x, MP_MAT3x2 y, MF3 a) { return x * y + a; }
+MF4 MulAdd(MF2 x, MP_MAT4x2 y, MF4 a) { return x * y + a; }
+MF2 MulAdd(MF3 x, MP_MAT2x3 y, MF2 a) { return x * y + a; }
+MF3 MulAdd(MF3 x, MP_MAT3x3 y, MF3 a) { return x * y + a; }
+MF4 MulAdd(MF3 x, MP_MAT4x3 y, MF4 a) { return x * y + a; }
+MF2 MulAdd(MF4 x, MP_MAT2x4 y, MF2 a) { return x * y + a; }
+MF3 MulAdd(MF4 x, MP_MAT3x4 y, MF3 a) { return x * y + a; }
+MF4 MulAdd(MF4 x, MP_MAT4x4 y, MF4 a) { return x * y + a; }
 // HLSL 允许标量累加器（标量到向量广播），例如 MulAdd(x, M, 0.0)
-vec2 MulAdd(vec2 x, mat2x2 y, float a) { return x * y + vec2(a); }
-vec3 MulAdd(vec2 x, mat3x2 y, float a) { return x * y + vec3(a); }
-vec4 MulAdd(vec2 x, mat4x2 y, float a) { return x * y + vec4(a); }
-vec2 MulAdd(vec3 x, mat2x3 y, float a) { return x * y + vec2(a); }
-vec3 MulAdd(vec3 x, mat3x3 y, float a) { return x * y + vec3(a); }
-vec4 MulAdd(vec3 x, mat4x3 y, float a) { return x * y + vec4(a); }
-vec2 MulAdd(vec4 x, mat2x4 y, float a) { return x * y + vec2(a); }
-vec3 MulAdd(vec4 x, mat3x4 y, float a) { return x * y + vec3(a); }
-vec4 MulAdd(vec4 x, mat4x4 y, float a) { return x * y + vec4(a); }
+MF2 MulAdd(MF2 x, MP_MAT2x2 y, MF a) { return x * y + MF2(a); }
+MF3 MulAdd(MF2 x, MP_MAT3x2 y, MF a) { return x * y + MF3(a); }
+MF4 MulAdd(MF2 x, MP_MAT4x2 y, MF a) { return x * y + MF4(a); }
+MF2 MulAdd(MF3 x, MP_MAT2x3 y, MF a) { return x * y + MF2(a); }
+MF3 MulAdd(MF3 x, MP_MAT3x3 y, MF a) { return x * y + MF3(a); }
+MF4 MulAdd(MF3 x, MP_MAT4x3 y, MF a) { return x * y + MF4(a); }
+MF2 MulAdd(MF4 x, MP_MAT2x4 y, MF a) { return x * y + MF2(a); }
+MF3 MulAdd(MF4 x, MP_MAT3x4 y, MF a) { return x * y + MF3(a); }
+MF4 MulAdd(MF4 x, MP_MAT4x4 y, MF a) { return x * y + MF4(a); }
 
 //!PASS 1
 //!DESC Conv-4x3x3x3
@@ -354,37 +337,45 @@ void Pass4(uint2 blockStart, uint3 threadId) {
     // [ a, d, g ]
     // [ b, e, h ]
     // [ c, f, i ]
-    vec4 a = textureLod(tex1, pos + float2(-inputPt.x, -inputPt.y), 0.0);
-    vec4 b = textureLod(tex1, pos + float2(-inputPt.x, 0), 0.0);
-    vec4 c = textureLod(tex1, pos + float2(-inputPt.x, inputPt.y), 0.0);
-    vec4 d = textureLod(tex1, pos + float2(0, -inputPt.y), 0.0);
-    vec4 e = textureLod(tex1, pos, 0.0);
-    vec4 f = textureLod(tex1, pos + float2(0, inputPt.y), 0.0);
-    vec4 g = textureLod(tex1, pos + float2(inputPt.x, -inputPt.y), 0.0);
-    vec4 h = textureLod(tex1, pos + float2(inputPt.x, 0), 0.0);
-    vec4 i = textureLod(tex1, pos + float2(inputPt.x, inputPt.y), 0.0);
-
     vec3 result = vec3(-0.0052927984, -0.0060193934, -0.0048643993);
-    result = MulAdd(max(a, 0), mat3x4(0.15873, -0.017379675, 0.009670625, 0.025388412, 0.17989138, -0.017363746, 0.0070157526, 0.027231036, 0.14648493, -0.019855022, 0.0075994316, 0.024052646), result);
-    result = MulAdd(max(b, 0), mat3x4(0.048195973, -0.115950756, 0.032125086, 0.01223746, 0.041760173, -0.12887983, 0.03397254, 0.020822672, 0.037366055, -0.12535639, 0.032950625, 0.0161561), result);
-    result = MulAdd(max(c, 0), mat3x4(0.0890567, 0.016081346, -0.011775135, 0.072103254, 0.094453335, 0.017434116, -0.010094134, 0.07940666, 0.09014035, 0.020783134, -0.018522855, 0.065876864), result);
-    result = MulAdd(max(d, 0), mat3x4(-0.04841196, 0.10912542, -0.013013885, 0.037505716, -0.06963968, 0.11813441, -0.01562045, 0.04352026, -0.056574684, 0.10643838, -0.013802797, 0.04645123), result);
-    result = MulAdd(max(e, 0), mat3x4(-0.3472869, 0.23654196, -0.045226905, -0.10267792, -0.36243078, 0.2305048, -0.041799217, -0.1123385, -0.33530185, 0.22150646, -0.042511635, -0.10845448), result);
-    result = MulAdd(max(f, 0), mat3x4(0.011987401, -0.15911353, 0.15675929, -0.09240023, 0.012285043, -0.17523928, 0.16531634, -0.09513292, 0.007813165, -0.1535267, 0.15948962, -0.084187366), result);
-    result = MulAdd(max(g, 0), mat3x4(0.069052905, -0.012180326, -0.044663202, -0.008540197, 0.07278333, -0.018794727, -0.04362803, -0.011201734, 0.0756627, -0.031050753, -0.038904265, -0.01556625), result);
-    result = MulAdd(max(h, 0), mat3x4(-0.08261173, 0.043515377, -0.06262993, 0.026696987, -0.09042543, 0.045066774, -0.07469342, 0.028740842, -0.07589266, 0.04037769, -0.058593787, 0.037405368), result);
-    result = MulAdd(max(i, 0), mat3x4(0.07975598, -0.07844719, 0.05668995, -0.020040333, 0.09597654, -0.07880916, 0.050163813, -0.019867316, 0.08997132, -0.06835411, 0.053357534, -0.01907621), result);
-    result = MulAdd(max(-a, 0), mat3x4(-0.017078733, -0.0033478448, -0.06354017, -0.010787706, -0.017393313, -0.0027439648, -0.062058125, -0.0062706997, -0.008266595, -0.0042334674, -0.04652064, -0.007573461), result);
-    result = MulAdd(max(-b, 0), mat3x4(-0.019895451, 0.026231976, -0.061950512, -0.018804235, -0.016341688, 0.023955572, -0.05481285, -0.016235247, -0.008712399, 0.0216376, -0.05261985, -0.0131616965), result);
-    result = MulAdd(max(-c, 0), mat3x4(-0.055628926, -0.0256364, -0.017604912, -0.0870202, -0.063315354, -0.028660972, -0.020851422, -0.0832279, -0.057192408, -0.02937357, -0.016070362, -0.07525406), result);
-    result = MulAdd(max(-d, 0), mat3x4(0.062738225, -0.06068257, 0.024919355, -0.07866227, 0.07106593, -0.06983662, 0.03227179, -0.098967604, 0.061644047, -0.066070385, 0.028569462, -0.092128105), result);
-    result = MulAdd(max(-e, 0), mat3x4(0.040397774, -0.09112752, 0.10833967, 0.27189335, 0.047241107, -0.10057507, 0.101835825, 0.27433604, 0.03962998, -0.09301817, 0.10027467, 0.26781923), result);
-    result = MulAdd(max(-f, 0), mat3x4(-0.044211388, 0.113148406, -0.17081551, 0.09636739, -0.042373534, 0.12423258, -0.18562958, 0.10763415, -0.03658007, 0.107804194, -0.17475435, 0.093332425), result);
-    result = MulAdd(max(-g, 0), mat3x4(-0.03798545, 0.018775463, 0.0055677597, -0.10728597, -0.047811143, 0.026812987, 0.0039081173, -0.12618187, -0.050768293, 0.03452908, -0.0017878668, -0.109045394), result);
-    result = MulAdd(max(-h, 0), mat3x4(0.06359783, -0.009819327, 0.025055679, -0.047140837, 0.064184755, -0.006616115, 0.024787048, -0.061695747, 0.04934199, -0.007431496, 0.017360551, -0.06440822), result);
-    result = MulAdd(max(-i, 0), mat3x4(0.060199022, 0.026998974, 0.17968474, 0.0075838566, 0.06482763, 0.028776823, 0.19337215, 0.010503482, 0.059514645, 0.024897143, 0.16760105, 0.011993149), result);
 
+    if (GetInputSize().x != 2147418112u) {
+        vec4 a =  textureLod(tex1, pos + float2(-inputPt.x, -inputPt.y), 0.0);
+        vec4 b =  textureLod(tex1, pos + float2(-inputPt.x, 0), 0.0);
+        result = MulAdd(max(a, 0), mat3x4(0.15873, -0.017379675, 0.009670625, 0.025388412, 0.17989138, -0.017363746, 0.0070157526, 0.027231036, 0.14648493, -0.019855022, 0.0075994316, 0.024052646), result);
+        result = MulAdd(max(-a, 0), mat3x4(-0.017078733, -0.0033478448, -0.06354017, -0.010787706, -0.017393313, -0.0027439648, -0.062058125, -0.0062706997, -0.008266595, -0.0042334674, -0.04652064, -0.007573461), result);
+        result = MulAdd(max(b, 0), mat3x4(0.048195973, -0.115950756, 0.032125086, 0.01223746, 0.041760173, -0.12887983, 0.03397254, 0.020822672, 0.037366055, -0.12535639, 0.032950625, 0.0161561), result);
+        result = MulAdd(max(-b, 0), mat3x4(-0.019895451, 0.026231976, -0.061950512, -0.018804235, -0.016341688, 0.023955572, -0.05481285, -0.016235247, -0.008712399, 0.0216376, -0.05261985, -0.0131616965), result);
+    }
+    if (GetInputSize().x != 2147418113u) {
+        vec4 c =  textureLod(tex1, pos + float2(-inputPt.x, inputPt.y), 0.0);
+        vec4 d =  textureLod(tex1, pos + float2(0, -inputPt.y), 0.0);
+        result = MulAdd(max(c, 0), mat3x4(0.0890567, 0.016081346, -0.011775135, 0.072103254, 0.094453335, 0.017434116, -0.010094134, 0.07940666, 0.09014035, 0.020783134, -0.018522855, 0.065876864), result);
+        result = MulAdd(max(-c, 0), mat3x4(-0.055628926, -0.0256364, -0.017604912, -0.0870202, -0.063315354, -0.028660972, -0.020851422, -0.0832279, -0.057192408, -0.02937357, -0.016070362, -0.07525406), result);
+        result = MulAdd(max(d, 0), mat3x4(-0.04841196, 0.10912542, -0.013013885, 0.037505716, -0.06963968, 0.11813441, -0.01562045, 0.04352026, -0.056574684, 0.10643838, -0.013802797, 0.04645123), result);
+        result = MulAdd(max(-d, 0), mat3x4(0.062738225, -0.06068257, 0.024919355, -0.07866227, 0.07106593, -0.06983662, 0.03227179, -0.098967604, 0.061644047, -0.066070385, 0.028569462, -0.092128105), result);
+    }
+    if (GetInputSize().x != 2147418114u) {
+        vec4 e =  textureLod(tex1, pos, 0.0);
+        vec4 f =  textureLod(tex1, pos + float2(0, inputPt.y), 0.0);
+        result = MulAdd(max(e, 0), mat3x4(-0.3472869, 0.23654196, -0.045226905, -0.10267792, -0.36243078, 0.2305048, -0.041799217, -0.1123385, -0.33530185, 0.22150646, -0.042511635, -0.10845448), result);
+        result = MulAdd(max(-e, 0), mat3x4(0.040397774, -0.09112752, 0.10833967, 0.27189335, 0.047241107, -0.10057507, 0.101835825, 0.27433604, 0.03962998, -0.09301817, 0.10027467, 0.26781923), result);
+        result = MulAdd(max(f, 0), mat3x4(0.011987401, -0.15911353, 0.15675929, -0.09240023, 0.012285043, -0.17523928, 0.16531634, -0.09513292, 0.007813165, -0.1535267, 0.15948962, -0.084187366), result);
+        result = MulAdd(max(-f, 0), mat3x4(-0.044211388, 0.113148406, -0.17081551, 0.09636739, -0.042373534, 0.12423258, -0.18562958, 0.10763415, -0.03658007, 0.107804194, -0.17475435, 0.093332425), result);
+    }
+    if (GetInputSize().x != 2147418115u) {
+        vec4 g =  textureLod(tex1, pos + float2(inputPt.x, -inputPt.y), 0.0);
+        vec4 h =  textureLod(tex1, pos + float2(inputPt.x, 0), 0.0);
+        result = MulAdd(max(g, 0), mat3x4(0.069052905, -0.012180326, -0.044663202, -0.008540197, 0.07278333, -0.018794727, -0.04362803, -0.011201734, 0.0756627, -0.031050753, -0.038904265, -0.01556625), result);
+        result = MulAdd(max(-g, 0), mat3x4(-0.03798545, 0.018775463, 0.0055677597, -0.10728597, -0.047811143, 0.026812987, 0.0039081173, -0.12618187, -0.050768293, 0.03452908, -0.0017878668, -0.109045394), result);
+        result = MulAdd(max(h, 0), mat3x4(-0.08261173, 0.043515377, -0.06262993, 0.026696987, -0.09042543, 0.045066774, -0.07469342, 0.028740842, -0.07589266, 0.04037769, -0.058593787, 0.037405368), result);
+        result = MulAdd(max(-h, 0), mat3x4(0.06359783, -0.009819327, 0.025055679, -0.047140837, 0.064184755, -0.006616115, 0.024787048, -0.061695747, 0.04934199, -0.007431496, 0.017360551, -0.06440822), result);
+    }
+    if (GetInputSize().x != 2147418116u) {
+        vec4 i =  textureLod(tex1, pos + float2(inputPt.x, inputPt.y), 0.0);
+        result = MulAdd(max(i, 0), mat3x4(0.07975598, -0.07844719, 0.05668995, -0.020040333, 0.09597654, -0.07880916, 0.050163813, -0.019867316, 0.08997132, -0.06835411, 0.053357534, -0.01907621), result);
+        result = MulAdd(max(-i, 0), mat3x4(0.060199022, 0.026998974, 0.17968474, 0.0075838566, 0.06482763, 0.028776823, 0.19337215, 0.010503482, 0.059514645, 0.024897143, 0.16760105, 0.011993149), result);
+    }
     result += textureLod(INPUT, pos, 0.0).rgb;
-
     mpStore(OUTPUT, ivec2(gxy), vec4(result, 1));
 }

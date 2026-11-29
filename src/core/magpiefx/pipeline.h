@@ -3,6 +3,7 @@
 #include "effect_desc.h"
 #include "parser.h"
 
+#include <QImage>
 #include <QSize>
 #include <QStringList>
 #include <QVector>
@@ -23,6 +24,15 @@ struct EffectPassTiming {
     QString effect;
     int pass = 0;
     double ms = 0.0;
+};
+
+//! 单个中间通道的输出帧截图。
+struct PassCapture {
+    QString effect;
+    int pass = 0;
+    QString textureName;
+    QSize size;
+    QImage image;
 };
 
 //! 输出画面在渲染区里的九宫格对齐（对齐 Magpie 语义）。
@@ -54,6 +64,8 @@ struct EffectStage {
     ScalingType scalingType = ScalingType::Normal;
     //! 效果自带 WIDTH/HEIGHT 时为 false：配方层的 scalingType/scale 被忽略。
     bool canScale = true;
+    //! 是否启用了原生 FP16 SPIR-V 路径。
+    bool fp16 = false;
 };
 
 //! 效果链管线：逐级尺寸、自动补 Bicubic、逐通道 GPU 计时、尺寸变化时就地重建纹理。
@@ -81,7 +93,12 @@ public:
     void setOutputAlignment(OutputAlignment alignment);
     OutputAlignment outputAlignment() const { return m_alignment; }
 
+    void setInlineParams(bool on);
+    bool inlineParams() const { return m_inlineParams; }
+
     bool render(QOpenGLFunctions_4_3_Core* gl, unsigned int inputTexture, const QSize& inputSize);
+    bool capturePassOutputs(QOpenGLFunctions_4_3_Core* gl, unsigned int inputTexture,
+                            const QSize& inputSize, QVector<PassCapture>* out);
 
     unsigned int outputTexture() const { return m_outputTexture; }
     QSize outputSize() const { return m_outputSize; }
@@ -130,6 +147,7 @@ private:
     QSize m_rendererSize;
     bool m_fullscreen = true;
     OutputAlignment m_alignment = OutputAlignment::Center;
+    bool m_inlineParams = false;
 
     QOpenGLFunctions_4_3_Core* m_gl = nullptr;
     std::vector<std::unique_ptr<Item>> m_items;

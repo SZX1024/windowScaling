@@ -37,7 +37,7 @@ vec3 LocalMax(vec3 c, vec3 n, vec3 s, vec3 w, vec3 e, vec3 nw, vec3 ne, vec3 sw,
 //!DESC AMD FidelityFX 对比度自适应锐化（3x3 邻域，负旁瓣 + 局部钳制）
 //!IN INPUT
 //!OUT OUTPUT
-//!BLOCK_SIZE 16, 16
+//!BLOCK_SIZE 8, 8
 //!NUM_THREADS 8, 8, 1
 void Pass1(uint2 blockStart, uint3 threadId)
 {

@@ -124,6 +124,8 @@ void Injector::close()
 
     m_root = 0;
     m_target = 0;
+    m_cachedChild = 0;
+    m_cachedChildRect = QRect();
     m_escKey = 0;
     m_f1Key = 0;
     m_touchActive = false;
@@ -189,6 +191,8 @@ void Injector::setTarget(unsigned long winId, const QRect &gameRect)
 {
     m_target = winId;
     m_gameRect = gameRect;
+    m_cachedChild = 0;
+    m_cachedChildRect = QRect();
 }
 
 void Injector::sendState(long action)
@@ -316,39 +320,65 @@ static void debugLog(const char *tag, bool ok, unsigned long win, const QPoint &
     }
 }
 
-static bool deliverEvent(Display *dpy, unsigned long target, const QRect &gameRect, XEvent &ev,
-                         long mask, const QPoint &gameLocal, bool isButton, Injector::Stats &stats)
+bool Injector::deliverEvent(void *xEventPtr, long mask, const QPoint &gameLocal, bool isButton)
 {
-    if (!dpy || !target) {
-        ++stats.dropped;
+    if (!m_dpy || !m_target) {
+        ++m_stats.dropped;
         return false;
     }
-    if (XSendEvent(dpy, target, False, mask, &ev)) {
+    XEvent &ev = *static_cast<XEvent *>(xEventPtr);
+    if (XSendEvent(m_dpy, m_target, False, mask, &ev)) {
         return true;
     }
-    int lx = 0, ly = 0;
-    const unsigned long deep = findWindowAtRec(dpy, target, gameLocal, &lx, &ly, 4);
-    if (deep && deep != target) {
+
+    auto dispatchToChild = [&](unsigned long child, int lx, int ly) -> bool {
         XEvent copy = ev;
         if (isButton) {
-            copy.xbutton.window = deep;
+            copy.xbutton.window = child;
             copy.xbutton.x = lx;
             copy.xbutton.y = ly;
-            copy.xbutton.x_root = gameRect.x() + lx;
-            copy.xbutton.y_root = gameRect.y() + ly;
+            copy.xbutton.x_root = m_gameRect.x() + gameLocal.x();
+            copy.xbutton.y_root = m_gameRect.y() + gameLocal.y();
         } else {
-            copy.xmotion.window = deep;
+            copy.xmotion.window = child;
             copy.xmotion.x = lx;
             copy.xmotion.y = ly;
-            copy.xmotion.x_root = gameRect.x() + lx;
-            copy.xmotion.y_root = gameRect.y() + ly;
+            copy.xmotion.x_root = m_gameRect.x() + gameLocal.x();
+            copy.xmotion.y_root = m_gameRect.y() + gameLocal.y();
         }
-        if (XSendEvent(dpy, deep, False, mask, &copy)) {
-            ++stats.redirected;
+        return XSendEvent(m_dpy, child, False, mask, &copy) != 0;
+    };
+
+    // Fast path: 命中上次解析到的最深可见子窗口，省去高频 motion 时的 XQueryTree 往返。
+    if (m_cachedChild != 0 && m_cachedChildRect.contains(gameLocal)) {
+        const int lx = gameLocal.x() - m_cachedChildRect.x();
+        const int ly = gameLocal.y() - m_cachedChildRect.y();
+        if (dispatchToChild(m_cachedChild, lx, ly)) {
+            ++m_stats.redirected;
+            return true;
+        }
+        m_cachedChild = 0;
+        m_cachedChildRect = QRect();
+    }
+
+    int lx = 0, ly = 0;
+    const unsigned long deep = findWindowAtRec(m_dpy, m_target, gameLocal, &lx, &ly, 4);
+    if (deep && deep != m_target) {
+        if (dispatchToChild(deep, lx, ly)) {
+            XWindowAttributes ca{};
+            int ox = 0, oy = 0;
+            Window dummy = None;
+            if (XGetWindowAttributes(m_dpy, deep, &ca)
+                && XTranslateCoordinates(m_dpy, deep, m_target, 0, 0, &ox, &oy, &dummy)
+                && ca.width > 0 && ca.height > 0) {
+                m_cachedChild = deep;
+                m_cachedChildRect = QRect(ox, oy, ca.width, ca.height);
+            }
+            ++m_stats.redirected;
             return true;
         }
     }
-    ++stats.dropped;
+    ++m_stats.dropped;
     return false;
 }
 
@@ -368,7 +398,7 @@ void Injector::motion(const QPoint &p, unsigned int state)
     ev.xmotion.state = state;
     ev.xmotion.is_hint = NotifyNormal;
     ++m_stats.motion;
-    const bool ok = deliverEvent(m_dpy, m_target, m_gameRect, ev, PointerMotionMask, p, false, m_stats);
+    const bool ok = deliverEvent(&ev, PointerMotionMask, p, false);
     XFlush(m_dpy);
     debugLog("motion", ok, m_target, p, m_stats);
 }
@@ -406,8 +436,7 @@ void Injector::button(int btn, bool pressed, const QPoint &p, unsigned int state
     } else {
         ++m_stats.release;
     }
-    const bool ok = deliverEvent(m_dpy, m_target, m_gameRect, ev,
-                                 pressed ? ButtonPressMask : ButtonReleaseMask, p, true, m_stats);
+    const bool ok = deliverEvent(&ev, pressed ? ButtonPressMask : ButtonReleaseMask, p, true);
     XFlush(m_dpy);
     debugLog(pressed ? "press" : "release", ok, m_target, p, m_stats);
 }
@@ -632,7 +661,21 @@ int Injector::selfTestTouch()
               .arg(forcedRelease.releaseState, 0, 16)
               .arg(inj.touchActive() ? 1 : 0));
 
-    // 6) 统计
+    // 6) 右键（Button3 / 双指轻触语义）与 Button3Mask
+    TouchProbe rightClick;
+    inj.button(3, true, QPoint(24, 24), 0);
+    inj.button(3, false, QPoint(24, 24), 0);
+    pumpEvents(dpy, &rightClick, 120);
+    check(rightClick.press == 1 && rightClick.pressButton == 3 && rightClick.pressState == 0
+              && rightClick.release == 1 && (rightClick.releaseState & Button3Mask) != 0,
+          "右键 inject button=3 -> Button3Press/Release + Button3Mask",
+          QStringLiteral("press=%1 btn=%2 release=%3 relState=0x%4")
+              .arg(rightClick.press)
+              .arg(rightClick.pressButton)
+              .arg(rightClick.release)
+              .arg(rightClick.releaseState, 0, 16));
+
+    // 7) 统计
     const Injector::Stats st = inj.stats();
     check(st.touchDown == 2 && st.touchMotion == 1 && st.touchUp == 2,
           "触控统计 touchDown/Motion/Up = 2/1/2（含补发抬起）",

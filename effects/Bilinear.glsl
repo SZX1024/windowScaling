@@ -17,7 +17,7 @@ SamplerState sam;
 //!DESC 双线性放大
 //!IN INPUT
 //!OUT OUTPUT
-//!BLOCK_SIZE 16, 16
+//!BLOCK_SIZE 8, 8
 //!NUM_THREADS 8, 8, 1
 void Pass1(uint2 blockStart, uint3 threadId)
 {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cursor_overlay.h"
 #include "effect_desc.h"
 #include "pipeline.h"
 #include "toolbar_state.h"
@@ -27,6 +28,7 @@ QT_BEGIN_NAMESPACE
 class QOpenGLBuffer;
 class QOpenGLShaderProgram;
 class QOpenGLVertexArrayObject;
+class QTimer;
 QT_END_NAMESPACE
 
 class QOpenGLFunctions_4_3_Core;
@@ -40,8 +42,11 @@ class Pipeline;
 class RenderGLWidget : public QOpenGLWidget {
     Q_OBJECT
 public:
-    enum class ScaleMode { Fit, Integer };
+    enum class ScaleMode { Fit, Integer, Stretch };
     using Alignment = magpiefx::OutputAlignment;
+
+    static QString scaleModeName(ScaleMode mode);
+    static bool scaleModeFromName(const QString& name, ScaleMode* out);
 
     explicit RenderGLWidget(QWidget* parent = nullptr);
     ~RenderGLWidget() override;
@@ -49,6 +54,7 @@ public:
     //! 新的一帧（QImage::Format_RGB32）；只在捕获源报告有 damage 时调用。
     void setFrame(const QImage& rgb32);
     void setChain(const QVector<magpiefx::EffectOption>& chain, const QString& chainName);
+    void setInlineParams(bool on);
     void setModeName(const QString& name);
     void setScaleMode(ScaleMode mode);
     ScaleMode scaleMode() const { return m_scaleMode; }
@@ -60,6 +66,9 @@ public:
     void setFrameRateLimit(bool enabled, int maxFps);
     bool frameRateLimitEnabled() const { return m_limitEnabled; }
     int maxFrameRate() const { return m_maxFps; }
+    //! 最小帧率（0 = 关闭，静止画面完全跳过呈现；>0 时在静止超过 1/minFps 秒后重呈上一帧纹理以稳定 GPU 频率）。
+    void setMinFrameRate(int fps);
+    int minFrameRate() const { return m_minFps; }
     //! 输出对齐（GAP-005）。
     void setOutputAlignment(Alignment alignment);
     Alignment outputAlignment() const { return m_alignment; }
@@ -76,6 +85,13 @@ public:
     //! 换回源窗口客户区（gameLocal = 裁剪偏移 + 归一化 x 裁剪后尺寸）。
     void setCropMargins(const QMargins& margins);
     QMargins cropMargins() const { return m_crop; }
+    //! 当捕获源包含 WM 标题栏时，源客户区相对捕获帧左上角的偏移。
+    void setClientOffset(const QPoint& offset);
+    QPoint clientOffset() const { return m_clientOffset; }
+
+    //! 自绘光标设置（Magpie「光标」组）。
+    void setCursorConfig(const ws::CursorConfig& config);
+    ws::CursorConfig cursorConfig() const;
 
     //! GAP-002：窗口化呈现（内容区就是窗口客户区；全屏时=整屏）。
     //! 只影响诊断输出与工具栏文案，呈现/映射算法相同（等比 Fit + 居中 + 黑边）。
@@ -87,6 +103,8 @@ public:
     //! GAP-008：从最终渲染纹理读回一帧（glGetTexImage，非窗口 grab）；
     //! 纹理不可用时退回 grabFramebuffer()。要求 widget 已 show()。
     QImage takeOutputFrame();
+    //! 逐通道读回每个 pass 的输出纹理。
+    QVector<magpiefx::PassCapture> takePassFrames();
 
     //! 每一级的实际尺寸（GAP-001 验证用）："Bilinear 1280x720->2560x1440(Fit)"。
     QString stageSummary() const;
@@ -94,6 +112,8 @@ public:
     //! 自检接缝（与 ws::Shortcuts::handleKeyPressForTest 同性质）：不依赖真实触摸屏，
     //! 按 phase 0=按下 1=移动 2=抬起 + 控件内坐标走与 QTouchEvent 完全相同的代码路径。
     void simulateTouchForTest(int phase, const QPoint& local);
+    //! 多指手势自检接缝：gesture 0=双指轻触(右键) 1=双指竖滑(arg=dy px) 2=双指捏合(arg=factor) 3=TouchCancel。
+    void simulateMultiTouchForTest(int gesture, const QPoint& local, double arg = 0.0);
 
     QRect destRect() const { return m_dest; }
     QSize sourceSize() const { return m_src; }
@@ -133,6 +153,8 @@ signals:
     void pointerLeftContent();
     //! 工具栏第五个按钮：全屏 <-> 窗口化。
     void windowedToggleRequested();
+    //! 窗口化模式下的双指捏合缩放手势。
+    void pinchZoom(double factor);
 
 protected:
     void initializeGL() override;
@@ -167,6 +189,9 @@ private:
     void computeDest();
     void paintHud(QPainter& painter);
     void paintToolbar(QPainter& painter);
+    void paintCursor(QPainter& painter);
+    void updateCursorShape();
+    bool shouldDrawCursor() const;
     QRect toolbarRect() const;
     ToolbarAction toolbarActionAt(const QPoint& pos) const;
     void updateToolbarVisibility(qint64 nowNsecs);
@@ -193,6 +218,9 @@ private:
     unsigned int m_texture = 0;
     int m_textureWidth = 0;
     int m_textureHeight = 0;
+    unsigned int m_pbos[2] = {0, 0};
+    int m_pboIndex = 0;
+    qsizetype m_pboSize = 0;
 
     QImage m_frame;
     bool m_frameDirty = false;
@@ -223,6 +251,8 @@ private:
     bool m_limitEnabled = false;
     int m_maxFps = 60;
     qint64 m_periodNs = 1000000000LL / 60;
+    int m_minFps = 0;
+    qint64 m_lastPresentNs = 0;
 
     bool m_forceRepaint = true;
     int m_chainRuns = 0;
@@ -240,23 +270,44 @@ private:
     bool m_touchEnabled = false;
     //! 触控进行中：屏蔽同一时刻 Qt 合成的鼠标事件，避免重复注入。
     bool m_touchInProgress = false;
+    int m_touchPrimaryId = -1;
     QPointF m_touchPos;
     qint64 m_touchEndNs = 0;
+    bool m_twoFingerActive = false;
+    qint64 m_twoFingerStartNs = 0;
+    QPointF m_twoFingerStartCenter;
+    QPointF m_twoFingerLastCenter;
+    double m_twoFingerStartDist = 0.0;
+    double m_twoFingerLastDist = 0.0;
+    double m_twoFingerScrollAccum = 0.0;
+    bool m_twoFingerMoved = false;
+
     QPoint m_pointerPos = QPoint(-1, -1);
     bool m_pointerInside = false;
     bool m_toolbarPressConsumed = false;
     qint64 m_toolbarHideAtNs = -1;
 
     QMargins m_crop;
+    QPoint m_clientOffset;
     bool m_windowed = false;
     bool m_pointerInContent = false;
+    bool m_overlayOnlyRepaint = false;
+
+    std::unique_ptr<ws::CursorOverlay> m_cursorOverlay;
+    QTimer* m_cursorHideTimer = nullptr;
+    bool m_cursorAutoHidden = false;
 
     bool m_checksPending = false;
     bool m_checksDone = false;
 
     QVector<magpiefx::EffectOption> m_pendingChain;
+    bool m_inlineParams = false;
     bool m_chainDirty = false;
+    bool m_compileNoticeShown = false;
     QStringList m_pipelineErrors;
+    QImage m_hudCache;
+    QString m_hudCacheKey;
+    qreal m_hudCacheDpr = 0.0;
 };
 
 //! 容器（保持 P0 的 ScalingView 形态：QWidget + 单个 GL 子控件）。

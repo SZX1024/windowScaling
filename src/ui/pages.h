@@ -26,19 +26,26 @@ public:
     explicit HomePage(ws::settings::AppSettings* settings, QWidget* parent = nullptr);
 
     void refreshWindows();
+    void reloadModes();
     unsigned long selectedWindow() const;
+    QString selectedMode() const;
 
 signals:
     void settingsChanged();
-    void scaleRequested(unsigned long windowId);
+    void modeSelected(const QString& modeName);
+    void scaleRequested(unsigned long windowId, const QString& modeName);
     void stopRequested();
+    void autoScaleChanged(bool enabled);
 
 private:
+    int targetProfileIndex() const;
+    void syncModeFromWindow();
     void startCountdown();
     void tickCountdown();
 
     ws::settings::AppSettings* m_settings = nullptr;
     QComboBox* m_windowCombo = nullptr;
+    QComboBox* m_modeCombo = nullptr;
     QSpinBox* m_timerSpin = nullptr;
     QPushButton* m_timerButton = nullptr;
     QLabel* m_timerLabel = nullptr;
@@ -70,6 +77,9 @@ private:
     void renameMode();
     void deleteMode();
     void restoreBuiltinModes();
+    void setAsDefaultMode();
+    void exportModes();
+    void importModes();
 
     ws::settings::AppSettings* m_settings = nullptr;
     const EffectCatalog* m_catalog = nullptr;

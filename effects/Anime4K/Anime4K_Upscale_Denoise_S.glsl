@@ -45,81 +45,64 @@ SamplerState sam1;
 // 手工修订：见 tools/hlsl2glsl.py 的 FIXUPS 表（本文件 0 处）。
 
 // ---- HLSL 兼容层（tools/hlsl2glsl.py 注入，对应 docs/MAGPIEFX-GLSL.md §7）----
+#ifndef MF
 #define MF float
+#endif
+#ifndef MP_MAT2x2
+#define MP_MAT2x2 mat2x2
+#define MP_MAT3x2 mat3x2
+#define MP_MAT4x2 mat4x2
+#define MP_MAT2x3 mat2x3
+#define MP_MAT3x3 mat3x3
+#define MP_MAT4x3 mat4x3
+#define MP_MAT2x4 mat2x4
+#define MP_MAT3x4 mat3x4
+#define MP_MAT4x4 mat4x4
+#endif
 
 // 纹理写入：越界写丢弃（等价 D3D 对 RWTexture2D 越界写的处理）
-void mpStore(image2D dst, ivec2 p, vec4 v)
+void mpStore(writeonly image2D dst, ivec2 p, vec4 v)
 {
     if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, ivec2(imageSize(dst))))) {
         imageStore(dst, p, v);
     }
 }
+void mpStore(writeonly image2D dst, ivec2 p, vec3 v) { mpStore(dst, p, vec4(v, 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, vec2 v) { mpStore(dst, p, vec4(v, 0.0, 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, float v) { mpStore(dst, p, vec4(v, 0.0, 0.0, 0.0)); }
+#ifdef MP_FP16
+void mpStore(writeonly image2D dst, ivec2 p, MF4 v) { mpStore(dst, p, vec4(v)); }
+void mpStore(writeonly image2D dst, ivec2 p, MF3 v) { mpStore(dst, p, vec4(vec3(v), 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, MF2 v) { mpStore(dst, p, vec4(vec2(v), 0.0, 0.0)); }
+void mpStore(writeonly image2D dst, ivec2 p, MF v)  { mpStore(dst, p, vec4(float(v), 0.0, 0.0, 0.0)); }
+#endif
 
-// HLSL Gather4 模拟。D3D 的 2x2 footprint 与双线性一致（纹素 floor(uv*size-0.5) 起），
-// 返回分量顺序为 (x, y, z, w) = (左下, 右下, 右上, 左上)：
-//   w z        左上 w = base           右上 z = base + (1, 0)
-//   x y        左下 x = base + (0, 1)  右下 y = base + (1, 1)
-struct MpGather4 {
-    vec4 x, y, z, w;
-};
+// HLSL Gather4 映射为 OpenGL 4.0+ 硬件 textureGather()（组件顺序 (x,y,z,w) 与 D3D 一致：左下/右下/右上/左上）。
+vec4 mpGatherRed(sampler2D t, vec2 uv)   { return textureGather(t, uv, 0); }
+vec4 mpGatherGreen(sampler2D t, vec2 uv) { return textureGather(t, uv, 1); }
+vec4 mpGatherBlue(sampler2D t, vec2 uv)  { return textureGather(t, uv, 2); }
+vec4 mpGatherAlpha(sampler2D t, vec2 uv) { return textureGather(t, uv, 3); }
 
-MpGather4 mpGather(sampler2D t, vec2 uv)
-{
-    ivec2 size = textureSize(t, 0);
-    ivec2 base = ivec2(floor(uv * vec2(size) - 0.5));
-    ivec2 hi = size - 1;
-    MpGather4 g;
-    g.w = texelFetch(t, clamp(base, ivec2(0), hi), 0);
-    g.z = texelFetch(t, clamp(base + ivec2(1, 0), ivec2(0), hi), 0);
-    g.x = texelFetch(t, clamp(base + ivec2(0, 1), ivec2(0), hi), 0);
-    g.y = texelFetch(t, clamp(base + ivec2(1, 1), ivec2(0), hi), 0);
-    return g;
-}
-
-vec4 mpGatherRed(sampler2D t, vec2 uv)
-{
-    MpGather4 g = mpGather(t, uv);
-    return vec4(g.x.r, g.y.r, g.z.r, g.w.r);
-}
-
-vec4 mpGatherGreen(sampler2D t, vec2 uv)
-{
-    MpGather4 g = mpGather(t, uv);
-    return vec4(g.x.g, g.y.g, g.z.g, g.w.g);
-}
-
-vec4 mpGatherBlue(sampler2D t, vec2 uv)
-{
-    MpGather4 g = mpGather(t, uv);
-    return vec4(g.x.b, g.y.b, g.z.b, g.w.b);
-}
-
-vec4 mpGatherAlpha(sampler2D t, vec2 uv)
-{
-    MpGather4 g = mpGather(t, uv);
-    return vec4(g.x.a, g.y.a, g.z.a, g.w.a);
-}
-
-// MulAdd(x, M, a) = x * M + a（矩阵类型按 MFRxC -> matCxR 映射）
-vec2 MulAdd(vec2 x, mat2x2 y, vec2 a) { return x * y + a; }
-vec3 MulAdd(vec2 x, mat3x2 y, vec3 a) { return x * y + a; }
-vec4 MulAdd(vec2 x, mat4x2 y, vec4 a) { return x * y + a; }
-vec2 MulAdd(vec3 x, mat2x3 y, vec2 a) { return x * y + a; }
-vec3 MulAdd(vec3 x, mat3x3 y, vec3 a) { return x * y + a; }
-vec4 MulAdd(vec3 x, mat4x3 y, vec4 a) { return x * y + a; }
-vec2 MulAdd(vec4 x, mat2x4 y, vec2 a) { return x * y + a; }
-vec3 MulAdd(vec4 x, mat3x4 y, vec3 a) { return x * y + a; }
-vec4 MulAdd(vec4 x, mat4x4 y, vec4 a) { return x * y + a; }
+// MulAdd(x, M, a) = x * M + a（矩阵类型按 MFRxC -> matCxR / f16matCxR 映射）
+MF2 MulAdd(MF2 x, MP_MAT2x2 y, MF2 a) { return x * y + a; }
+MF3 MulAdd(MF2 x, MP_MAT3x2 y, MF3 a) { return x * y + a; }
+MF4 MulAdd(MF2 x, MP_MAT4x2 y, MF4 a) { return x * y + a; }
+MF2 MulAdd(MF3 x, MP_MAT2x3 y, MF2 a) { return x * y + a; }
+MF3 MulAdd(MF3 x, MP_MAT3x3 y, MF3 a) { return x * y + a; }
+MF4 MulAdd(MF3 x, MP_MAT4x3 y, MF4 a) { return x * y + a; }
+MF2 MulAdd(MF4 x, MP_MAT2x4 y, MF2 a) { return x * y + a; }
+MF3 MulAdd(MF4 x, MP_MAT3x4 y, MF3 a) { return x * y + a; }
+MF4 MulAdd(MF4 x, MP_MAT4x4 y, MF4 a) { return x * y + a; }
 // HLSL 允许标量累加器（标量到向量广播），例如 MulAdd(x, M, 0.0)
-vec2 MulAdd(vec2 x, mat2x2 y, float a) { return x * y + vec2(a); }
-vec3 MulAdd(vec2 x, mat3x2 y, float a) { return x * y + vec3(a); }
-vec4 MulAdd(vec2 x, mat4x2 y, float a) { return x * y + vec4(a); }
-vec2 MulAdd(vec3 x, mat2x3 y, float a) { return x * y + vec2(a); }
-vec3 MulAdd(vec3 x, mat3x3 y, float a) { return x * y + vec3(a); }
-vec4 MulAdd(vec3 x, mat4x3 y, float a) { return x * y + vec4(a); }
-vec2 MulAdd(vec4 x, mat2x4 y, float a) { return x * y + vec2(a); }
-vec3 MulAdd(vec4 x, mat3x4 y, float a) { return x * y + vec3(a); }
-vec4 MulAdd(vec4 x, mat4x4 y, float a) { return x * y + vec4(a); }
+MF2 MulAdd(MF2 x, MP_MAT2x2 y, MF a) { return x * y + MF2(a); }
+MF3 MulAdd(MF2 x, MP_MAT3x2 y, MF a) { return x * y + MF3(a); }
+MF4 MulAdd(MF2 x, MP_MAT4x2 y, MF a) { return x * y + MF4(a); }
+MF2 MulAdd(MF3 x, MP_MAT2x3 y, MF a) { return x * y + MF2(a); }
+MF3 MulAdd(MF3 x, MP_MAT3x3 y, MF a) { return x * y + MF3(a); }
+MF4 MulAdd(MF3 x, MP_MAT4x3 y, MF a) { return x * y + MF4(a); }
+MF2 MulAdd(MF4 x, MP_MAT2x4 y, MF a) { return x * y + MF2(a); }
+MF3 MulAdd(MF4 x, MP_MAT3x4 y, MF a) { return x * y + MF3(a); }
+MF4 MulAdd(MF4 x, MP_MAT4x4 y, MF a) { return x * y + MF4(a); }
 
 //!PASS 1
 //!DESC Conv-4x3x3x3

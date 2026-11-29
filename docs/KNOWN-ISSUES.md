@@ -1,7 +1,7 @@
 # KNOWN-ISSUES —— v0.4 缺陷台账
 
-> 建立：2026-10-18；最后更新：2026-10-18（P1/P2 修复轮之后）
-> 适用：分支 `v0.4-magpie`，主程序 `bin/ws`
+> 建立：2026-10-18；最后更新：2026-11-28（v0.4 特性补齐与 Mesa/GLSL GPU 性能优化之后）
+> 适用：分支 `master`，主程序 `bin/ws`（v0.4.0）
 > 图例：✅ 已修并验证 ／ ⚠️ 部分完成（写清边界）／ ⏳ 未做 ／ 🧪 仅代码链路，需人工验证
 > **原版 Magpie 功能逐项对照（含效果库差距与未实现清单）见 `docs/FEATURE-MATRIX.md`。**
 
@@ -61,8 +61,8 @@ time 非 0。**是否彻底解决仍需用户真机确认**。
 | GAP-004 | 帧率限制 | ✅ | 相对绝对时间累积；夹取 10~1000；30fps→23 presents/s |
 | GAP-005 | 输出九宫格对齐 | ✅ | 离屏 FBO 包围盒：topLeft `bbox=(0,0)`、center 左右边距 180/180 |
 | GAP-006 | 全局热键 | ✅ | 4/4 真实 `XGrabKey`（keycode 58/25/40/39）；BadAccess 冲突在 stderr+状态栏+托盘气泡；放大中改键可 re-apply。**物理按键触发 🧪 待人工**（本环境无法合成真实按键） |
-| GAP-007 | 触控映射 | ⚠️ | 单点：`WA_AcceptTouchEvents` → gameLocal → `Injector::touchUp/Down/Motion` 全链路通；多点与 XI2 Touch 事件未做；**真实触屏入口 🧪 待人工** |
-| GAP-008 | 截图 | ✅ | 从最终渲染纹理 `glGetTexImage` 取帧（非窗口抓图）；Magpie 语义文件名模板、非法字符替换、重名去重、目录回落；工具栏第 4 个按钮 |
+| GAP-007 | 触控映射 | ⚠️ | 单点 + 多点手势：单指拖拽 + 双指右键/滚轮/捏合窗口缩放全链路通；**真实触屏入口 🧪 待人工** |
+| GAP-008 | 截图 | ✅ | 从最终渲染纹理 `glGetTexImage` 取帧 + `takePassScreenshots` 导出各 pass PNG/DDS；Magpie 模板、非法字符替换、去重、目录回落 |
 | GAP-009 | 工具栏三态 | ✅ | Off/Always/AutoHide（指针 y≤8 显示、离开 2 秒隐藏）；按钮：停止/等比·整数/HUD/截图/全屏·窗口化；条内事件不注入游戏 |
 
 ---
@@ -75,8 +75,8 @@ time 非 0。**是否彻底解决仍需用户真机确认**。
 | UNV-002 | 托盘菜单各项点击 | 🧪 |
 | UNV-003 | 关窗隐藏到托盘再唤出 | 🧪 |
 | UNV-004 | 全局热键物理按键 | 🧪 注册与匹配逻辑已自检，真机按键未按 |
-| UNV-005 | 真实 GPU 下异步 `GL_TIME_ELAPSED` | 🧪 开发机只有 llvmpipe，走同步降级 |
-| UNV-006 | 多显示器 | ⏳ 仍只支持主屏 |
+| UNV-005 | 真实 GPU 下异步 `GL_TIME_ELAPSED` | ✅ 已在 Intel Arc A770 (Mesa 26.2.7) 实机验证真实计时查询 |
+| UNV-006 | 多显示器 | ✅ 已实现 `closest`/`intersected`/`all` 策略并有 `test_features` 离线单测（真实多屏接入 🧪 待人工） |
 | UNV-007 | 第三方效果放进用户效果目录 | ⚠️ 单测用临时目录验证过 |
 
 ---
@@ -92,6 +92,9 @@ time 非 0。**是否彻底解决仍需用户真机确认**。
 | DEBT-005 | 尺寸变化整链重建 | ✅ 就地重建（program 复用），`rebuilds 0->1` 且 `builds` 不变 |
 | DEBT-006 | 旧实现与新代码并存 | ✅ v0.3 源码移入 `legacy/v03/` 并移出构建；`bin/windowScaling` 等旧二进制已删除；`windowScaling.sh` 改为启动 `bin/ws` |
 | DEBT-007 | `XShmCreateImage` 的 `XImage` 掩码全 0 | ✅ 已记录在文档；色序读 `visual->red_mask`（踩坑记录保留） |
+| DEBT-008 | CS 包装双重循环 + `//!STYLE PS` 坐标未归一化导致 GPU Hang / 花屏 | ✅ `compiler.cpp` 已改为单次调用 `PassN(mpGroupOrigin, mpThreadId)` 与归一化 `mpPos = (mpPixel+0.5)*GetOutputPt()`，并修正 18 个 `NUM_THREADS 8,8,1` 效果的 `BLOCK_SIZE 8,8` |
+| DEBT-009 | GUI 启动放大热键自冲突（`BadAccess` 4/4）与 `state_guard` 误清运行中实例 | ✅ `MainWindow::startScaling()` 先释放空闲热键再启动会话；`cleanStaleActiveScaleState()` 仅在持锁 `pid` 已退出时清理且跳过只读/IPC 命令 |
+| DEBT-010 | Mesa Iris / DG2 大核寄存器溢出、SPIR-V `glGetProgramBinary` 段错误与管线同步开销 | ✅ 通过 2-tap 活跃区间拆分 + uniform 基本块围栏、硬件 `textureGather`、选择性 SPIR-V FP16（`.spv` 缓存绕过 Mesa 26.2.7 `glGetProgramBinary` 空指针崩溃）、双缓冲 PBO、HUD 缓存与 `GL_TEXTURE_FETCH_BARRIER_BIT` 优化，`Anime4K_Restore_VL + CAS`（1080p→4K）从 `128.677 ms (7.8 fps)` 降至 FP32 `20.466 ms (48.9 fps)` / 混合预设 `32.457 ms (30.8 fps)` |
 
 ---
 
@@ -115,12 +118,15 @@ export XAUTHORITY=$(ls -t /run/user/1000/xauth_* | head -1)
 ./bin/ws --touch-selftest                  # 单点触控 → ButtonPress/Release
 WSCALING_ALIGN_TEST=1 ./bin/ws --selftest  # 九宫格对齐与每效果缩放
 WS_INPUT_DEBUG=1 ./bin/ws --scale ...      # 输入投递诊断
-ctest --test-dir build --output-on-failure # 5 项
-./bin/ws --ui-smoke build/ui               # 5 页截图
+ctest --test-dir build --output-on-failure # 7 项（magpiefx / features / shortcut / touch / screenshot / fatal_handler / windowed_crop）
+./bin/ws --ui-smoke /tmp/ws-ui       # 5 页截图
+./bin/ws --portable --ipc STATUS     # 便携模式 / 单实例 IPC 控制
 
 # 卡在底层时手动恢复（正常路径已由 DEBT-001 自动处理）
 wmctrl -i -r 0x<窗口ID> -b remove,below
 ```
+
+> KWin/Wayland 会话下，若未显式设置 `QT_QPA_PLATFORM` 且存在 `DISPLAY`，`bin/ws` 会自动设为 `xcb` 以保证 X11 窗口 ID、`XComposite` 与 `XSendEvent` 有效（离线 CI 仍支持 `QT_QPA_PLATFORM=offscreen`）。
 
 关键环境事实（实测，勿重复验证）：
 - KWin 6.7.5 Wayland + Xwayland 24.1.14；屏 2560x1440，分数缩放 1.25（Qt 逻辑 2048x1152）。
@@ -132,7 +138,6 @@ wmctrl -i -r 0x<窗口ID> -b remove,below
 
 ## 六、下一轮建议顺序
 
-1. **真实输入层**（BUG-001 + BUG-002 + GAP-007 多点）—— 唯一能根治"不稳定"的工作。
-2. 人工回归 UNV-001/002/003/004/005（需要有人在真机点几下）。
-3. DEBT-003 零拷贝捕获（DRI3/dmabuf），DEBT-004 若要做需要另立方案。
-4. 多显示器（UNV-006）。
+1. **真实输入层**（BUG-001 + BUG-002 + GAP-007 多点，若决定重新引入 Portal EIS）—— 唯一能根治"不稳定"的工作。
+2. 人工回归 UNV-001/002/003/004 与真实触屏 / 多显示器实机确认（需要有人在真机交互验收）。
+3. DEBT-003 零拷贝捕获（DRI3/dmabuf）。
